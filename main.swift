@@ -24,6 +24,28 @@ final class Model: ObservableObject {
     @Published var shown = false
     @Published var toolbar = false
     @Published var controlBlocked = false
+    @Published var wallpaper: NSImage? = Wallpaper.cached()
+    @Published var drift = false   // the wallpaper's slow drift on "Connecting to…"   // the phone's own, for "Connecting to…"
+}
+
+// The phone's wallpaper (lock screen's if it has its own), kept in Paired's cache folder and refreshed on connect.
+enum Wallpaper {
+    private static var file: URL {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("io.github.mr-robot6967.paired", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("wallpaper.png")
+    }
+    static func cached() -> NSImage? { NSImage(contentsOf: file) }
+    static func fetch(serial: String) -> NSImage? {
+        guard Session.ensureHelpers(serial) else { return nil }
+        let out = Session.adb(["-s", serial, "shell", "CLASSPATH=\(Session.helpersPath) app_process / PairedIcon 540 wallpaper"], timeout: 20)
+        guard let line = out.split(separator: "\n").first(where: { $0.hasPrefix("wallpaper ") }),
+              let data = Data(base64Encoded: String(line.dropFirst(10)).trimmingCharacters(in: .whitespaces)),
+              data.count > 1000, let image = NSImage(data: data) else { return nil }
+        try? data.write(to: file, options: .atomic)
+        return image
+    }
 }
 
 // Over the mirror while the phone refuses input, so ignored clicks aren't a mystery.
@@ -44,34 +66,63 @@ struct ControlBanner: View {
     }
 }
 
-// MARK: - Splash card
+// MARK: - "Connecting to…" (like iPhone Mirroring's)
+// The phone window's own shape and place, filled with the phone's wallpaper, blurred and slowly drifting, with
+// "Connecting to <phone>" on it. The live screen then fades in exactly where it is.
 
 struct Splash: View {
     @ObservedObject var model: Model
+    var bar: CGFloat
+    private var connecting: Bool { model.status.hasPrefix("Connecting") || model.status.hasPrefix("Looking") }
     var body: some View {
-        VStack(spacing: 22) {
-            ZStack(alignment: .top) {
-                RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.primary.opacity(0.9))
-                    .frame(width: 92, height: 188)
-                RoundedRectangle(cornerRadius: 17, style: .continuous)
-                    .fill(LinearGradient(colors: [.indigo, .blue, .teal], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 82, height: 178).padding(.top, 5).opacity(model.shown ? 1 : 0)
-                    .animation(.easeIn(duration: 0.6).delay(0.35), value: model.shown)
-                Circle().fill(.black).frame(width: 8, height: 8).padding(.top, 11)
-            }
-            .scaleEffect(model.shown ? 1 : 0.82)
-            VStack(spacing: 6) {
-                Text(model.name).font(.system(size: 20, weight: .semibold))
-                Text(model.status).font(.system(size: 13)).foregroundStyle(.secondary)
+        GeometryReader { g in
+            let w = g.size.width, h = max(1, g.size.height - bar)
+            VStack(spacing: 0) {
+                Color.clear.frame(height: bar)
+                ZStack {
+                    background(width: w, height: h)
+                    LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.38)], startPoint: .top, endPoint: .bottom)
+                    VStack(spacing: 5) {
+                        if connecting {
+                            Text("Connecting to").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.78))
+                            Text(model.name).font(.system(size: 27, weight: .semibold)).foregroundStyle(.white)
+                        } else {
+                            Text(model.name).font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
+                            Text(model.status).font(.system(size: 14)).foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
                     .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal, 26)
+                    .shadow(color: .black.opacity(0.25), radius: 8, y: 1)
+                    .animation(.easeInOut(duration: 0.25), value: model.status)
+                }
+                .frame(width: w, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: w * 0.115, style: .continuous))
             }
         }
-        .frame(width: 300, height: 380)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .scaleEffect(model.shown ? 1 : 0.9)
         .opacity(model.shown ? 1 : 0)
-        .animation(.spring(response: 0.55, dampingFraction: 0.78), value: model.shown)
-        .onAppear { DispatchQueue.main.async { model.shown = true } }
+        .animation(.spring(response: 0.5, dampingFraction: 0.84), value: model.shown)
+        .onAppear {
+            DispatchQueue.main.async { model.shown = true }
+            if !model.drift { withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { model.drift = true } }
+        }
+    }
+
+    @ViewBuilder private func background(width w: CGFloat, height h: CGFloat) -> some View {
+        if let image = model.wallpaper {
+            Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                .frame(width: w, height: h)
+                .blur(radius: 26)
+                .scaleEffect(model.drift ? 1.22 : 1.12)
+                .offset(x: model.drift ? w * 0.04 : -w * 0.04, y: model.drift ? -h * 0.03 : h * 0.03)
+                .saturation(1.15)
+        } else {   // before the first wallpaper arrives: a deep blue like Apple's
+            LinearGradient(colors: [Color(red: 0.13, green: 0.20, blue: 0.55), Color(red: 0.30, green: 0.36, blue: 0.85),
+                                    Color(red: 0.10, green: 0.12, blue: 0.35)],
+                           startPoint: model.drift ? .topLeading : .top, endPoint: model.drift ? .bottomTrailing : .bottom)
+        }
     }
 }
 
@@ -441,9 +492,15 @@ final class Session {
     static func lanPhones() -> [String] {
         // Only on networks where the phone has been seen (no adb-connecting to strangers' TVs on other Wi-Fi),
         // only one scan at a time, at most every 20 s.
-        guard let net = Companion.macSubnet(),
-              (UserDefaults.standard.stringArray(forKey: "phoneNets") ?? []).contains(netKey(net.addr, net.mask)),
-              scanLock.try() else { return [] }
+        guard let net = Companion.macSubnet() else { return [] }
+        guard (UserDefaults.standard.stringArray(forKey: "phoneNets") ?? []).contains(netKey(net.addr, net.mask)) else {
+            if Date().timeIntervalSince(lastScan) > 300 {   // say so now and then, not every few seconds
+                lastScan = Date()
+                clog("not searching this Wi-Fi: the phone hasn't been connected on it before (connect once by USB or adb connect)")
+            }
+            return []
+        }
+        guard scanLock.try() else { return [] }
         defer { scanLock.unlock() }
         guard Date().timeIntervalSince(lastScan) > 20 else { return [] }
         lastScan = Date()
@@ -456,11 +513,13 @@ final class Session {
         // phone's Wi-Fi power saving can make it answer too slowly for a quick port scan, but ARP still knows it.
         var found = arpPhones()
         if found.isEmpty {
+            // 1.2 s per address: a phone in Wi-Fi power saving can take over half a second to answer.
             for start in stride(from: 0, to: hosts.count, by: 64) {   // 64 sockets at a time: well under the fd limit
-                open += probe(Array(hosts[start ..< min(start + 64, hosts.count)]), port: 5555, timeoutMs: 600)
+                open += probe(Array(hosts[start ..< min(start + 64, hosts.count)]), port: 5555, timeoutMs: 1200)
             }
             usleep(500_000)                                           // late ARP replies from the scan land here
             found = arpPhones() + open
+            clog("searched this Wi-Fi for the phone (\(hosts.count) addresses): \(open.isEmpty ? "nothing answered" : "\(open.count) answered")")
         }
         var seen = Set<String>()
         return found.filter { !rejected.contains($0) && seen.insert($0).inserted }
@@ -1012,6 +1071,7 @@ final class Session {
 final class ScreenView: NSView {
     var session: Session?
     var onSwipeUpWhileLocked: (() -> Void)?   // swiping up on the phone's lock screen: unlock with Touch ID
+    static var lastInput = Date()            // your last click, key or scroll in the window (auto-pause)
     private var down = false
     private var downAt = CGPoint.zero
 
@@ -1059,7 +1119,17 @@ final class ScreenView: NSView {
         return CGPoint(x: x, y: y)
     }
 
-    override func mouseDown(with e: NSEvent) { down = true; downAt = phonePoint(e); session?.touch(0, at: downAt) }
+    override func mouseDown(with e: NSEvent) {
+        ScreenView.lastInput = Date()
+        // Control-click: touch and hold (app menus, editing the home screen), like iPhone Mirroring.
+        if e.modifierFlags.contains(.control) {
+            let p = phonePoint(e), s = session
+            s?.touch(0, at: p)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { s?.touch(1, at: p) }
+            return
+        }
+        down = true; downAt = phonePoint(e); session?.touch(0, at: downAt)
+    }
     override func mouseDragged(with e: NSEvent) { if down { session?.touch(2, at: phonePoint(e)) } }
     override func mouseUp(with e: NSEvent) {
         guard down else { return }
@@ -1083,6 +1153,7 @@ final class ScreenView: NSView {
     private var lockedSwipe: CGFloat = 0
     override func scrollWheel(with e: NSEvent) {
         guard let s = session else { return }
+        ScreenView.lastInput = Date()
         // Two-finger swipe up on the locked phone (trackpad): unlock with Touch ID, once per swipe.
         if s.phoneLocked == true, e.hasPreciseScrollingDeltas {
             if e.phase == .began { lockedSwipe = 0 }
@@ -1093,8 +1164,11 @@ final class ScreenView: NSView {
             return
         }
         if !e.hasPreciseScrollingDeltas {
-            // Android: positive vscroll = content moves down; positive hscroll = content moves left
-            s.scroll(at: phonePoint(e), dx: -e.scrollingDeltaX, dy: e.scrollingDeltaY)
+            // Android: positive vscroll = content moves down; positive hscroll = content moves left.
+            // Shift turns a mouse wheel sideways (macOS usually does this itself; not every mouse driver does).
+            var dx = e.scrollingDeltaX, dy = e.scrollingDeltaY
+            if e.modifierFlags.contains(.shift), dx == 0 { dx = dy; dy = 0 }
+            s.scroll(at: phonePoint(e), dx: -dx, dy: dy)
             return
         }
         if !e.momentumPhase.isEmpty { return }   // the phone does its own momentum
@@ -1162,6 +1236,7 @@ final class ScreenView: NSView {
 
     override func keyDown(with e: NSEvent) {
         guard let s = session else { return }
+        ScreenView.lastInput = Date()
         let cmd = e.modifierFlags.contains(.command)
         let chars = e.charactersIgnoringModifiers?.lowercased() ?? ""
         if cmd {
@@ -1260,16 +1335,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             phoneMenu.addItem(withTitle: title, action: sel, keyEquivalent: key).target = self
         }
         phoneItem.submenu = phoneMenu; menu.addItem(phoneItem)
+        // Window sizes, like iPhone Mirroring's View menu.
+        let viewItem = NSMenuItem(), viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(withTitle: "Larger", action: #selector(sizeLarger), keyEquivalent: "+").target = self
+        let larger2 = viewMenu.addItem(withTitle: "Larger", action: #selector(sizeLarger), keyEquivalent: "=")
+        larger2.target = self; larger2.isHidden = true; larger2.allowsKeyEquivalentWhenHidden = true   // ⌘= too, no Shift needed
+        viewMenu.addItem(withTitle: "Smaller", action: #selector(sizeSmaller), keyEquivalent: "-").target = self
+        viewMenu.addItem(withTitle: "Actual Size", action: #selector(sizeActual), keyEquivalent: "0").target = self
+        viewMenu.addItem(withTitle: "Phone Size", action: #selector(sizePhone), keyEquivalent: "9").target = self
+        viewItem.submenu = viewMenu; menu.addItem(viewItem)
         NSApp.mainMenu = menu
 
-        splash = MirrorWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 380), styleMask: .borderless, backing: .buffered, defer: false)
+        splash = MirrorWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 650), styleMask: .borderless, backing: .buffered, defer: false)
         splash.isOpaque = false
         splash.backgroundColor = .clear
         splash.hasShadow = true
         splash.isMovableByWindowBackground = true
-        splash.contentView = NSHostingView(rootView: Splash(model: model))
-        let vf = NSScreen.screens.first?.visibleFrame ?? .zero
-        splash.setFrameOrigin(NSPoint(x: vf.midX - 150, y: vf.midY - 190))
+        splash.contentView = NSHostingView(rootView: Splash(model: model, bar: barHeight))
+        placeSplash()
         splash.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
@@ -1290,6 +1373,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotKeys.register(kVK_ANSI_L, 2) { [weak self] in self?.companion.lockPhone() }     // ⌥⌘L anywhere
         hotKeys.register(kVK_ANSI_P, 3) { [weak self] in self?.openMirror() }              // ⌥⌘P anywhere
         hotKeys.start()
+        hangWatch.start()
         startClipboardSync()
         if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
             // First run: welcome and setup first, then the phone.
@@ -1326,6 +1410,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             wantMirror = true
             if session == nil {
                 model.status = "Looking for your phone…"
+                if !splash.isVisible { placeSplash(); model.shown = false; DispatchQueue.main.async { self.model.shown = true } }
                 splash.alphaValue = 1
                 splash.makeKeyAndOrderFront(nil)
                 if !connecting { poll() }
@@ -1350,7 +1435,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let s = session {
             s.onEnd = nil
             s.displayPower(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { s.stop() }
+            // The phone stays locked once the Mac is done with it, like iPhone Mirroring (real screen, see phoneInUse).
+            let serial = s.serial
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = Session.adb(["-s", serial, "shell", "input keyevent 223"])
+                DispatchQueue.main.async { s.stop() }
+            }
+            endInUseNotice(s.serial)
         }
         session = nil
         mirror?.orderOut(nil)
@@ -1541,8 +1632,55 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         screen = sv
     }
 
+    // The phone window's frame for a phone screen of this size, centred (or kept where it is).
+    func phoneFrame(_ size: CGSize, screen: NSScreen?, center: NSPoint?) -> NSRect {
+        let vf = (screen ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        var h = min(vf.height * 0.86, 920.0)
+        var wd = h * size.width / size.height
+        if wd > vf.width * 0.8 { wd = vf.width * 0.8; h = wd * size.height / size.width }
+        let c = center ?? NSPoint(x: vf.midX, y: vf.midY)
+        let total = NSSize(width: wd, height: h + barHeight)
+        return NSRect(x: c.x - total.width / 2, y: c.y - total.height / 2, width: total.width, height: total.height)
+    }
+
+    // "Connecting to…" takes the phone window's exact shape and place, so the live screen fades in right there.
+    func placeSplash() {
+        let d = UserDefaults.standard
+        let size = CGSize(width: max(1, d.double(forKey: "phoneW")), height: max(1, d.double(forKey: "phoneH")))
+        let known = size.width > 1 && size.height > 1
+        let visible = mirror?.isVisible == true
+        let f = phoneFrame(known ? size : CGSize(width: 1080, height: 2400), screen: mirror?.screen,
+                           center: visible ? mirror.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) } : nil)
+        splash.setFrame(f, display: true)
+    }
+
+    // MARK: sizes (View menu)
+
+    // Scale the window by `factor`, keeping its shape and centre, within the screen.
+    private func resizeMirror(to height: CGFloat) {
+        guard let w = mirror, w.isVisible, let s = session, s.size.width > 0 else { return }
+        let vf = (w.screen ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        let h = min(max(height, 360), vf.height)
+        let wd = h * s.size.width / s.size.height
+        let c = NSPoint(x: w.frame.midX, y: w.frame.midY)
+        var f = NSRect(x: c.x - wd / 2, y: c.y - (h + barHeight) / 2, width: wd, height: h + barHeight)
+        if f.maxY > vf.maxY { f.origin.y = vf.maxY - f.height }
+        if f.minY < vf.minY { f.origin.y = vf.minY }
+        w.animator().setFrame(f, display: true)
+    }
+    private var screenHeight: CGFloat { (mirror?.frame.height ?? 0) - barHeight }
+    @objc func sizeLarger() { resizeMirror(to: screenHeight * 1.15) }
+    @objc func sizeSmaller() { resizeMirror(to: screenHeight / 1.15) }
+    @objc func sizeActual() {   // one phone pixel per screen pixel
+        guard let s = session else { return }
+        resizeMirror(to: s.size.height / (mirror?.backingScaleFactor ?? 2))
+    }
+    @objc func sizePhone() { if let s = session { fit(s.size) } }
+
     func fit(_ size: CGSize) {
         guard let w = mirror, size.width > 0, size.height > 0 else { return }
+        UserDefaults.standard.set(Double(size.width), forKey: "phoneW")
+        UserDefaults.standard.set(Double(size.height), forKey: "phoneH")
         let vf = (w.screen ?? NSScreen.screens.first)?.visibleFrame ?? .zero
         var h = min(vf.height * 0.86, 920.0)
         var wd = h * size.width / size.height
@@ -1556,6 +1694,51 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     let hotKeys = HotKeys()
+
+    // MARK: the phone says it's in use from the Mac (like an iPhone in iPhone Mirroring)
+
+    private var inUseSince: Date?
+    static let macName = Host.current().localizedName ?? "your Mac"
+    func startInUseNotice(_ serial: String) {
+        guard inUseSince == nil else { return }
+        inUseSince = Date()
+        let title = PhoneOutput.shellQuote("In use from \(App.macName)")
+        let text = PhoneOutput.shellQuote("Paired is using this phone from your Mac. Unlock it here to take it back.")
+        DispatchQueue.global(qos: .utility).async {
+            _ = Session.adb(["-s", serial, "shell", "cmd notification post -S bigtext -t \(title) paired_inuse \(text)"])
+        }
+    }
+    func endInUseNotice(_ serial: String) {
+        guard let since = inUseSince else { return }
+        inUseSince = nil
+        let minutes = max(1, Int(Date().timeIntervalSince(since) / 60 + 0.5))
+        let title = PhoneOutput.shellQuote("Used from \(App.macName)")
+        let text = PhoneOutput.shellQuote("This phone was used from your Mac for \(minutes) minute\(minutes == 1 ? "" : "s").")
+        DispatchQueue.global(qos: .utility).async {
+            // There's no "cancel" for shell notifications: snooze the old one for a year.
+            let key = Session.adb(["-s", serial, "shell", "cmd notification list | grep -m1 '|paired_inuse|'"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty { _ = Session.adb(["-s", serial, "shell", "cmd notification snooze --for 31536000000 \(PhoneOutput.shellQuote(key))"]) }
+            _ = Session.adb(["-s", serial, "shell", "cmd notification post -S bigtext -t \(title) paired_used \(text)"])
+        }
+    }
+
+    // MARK: auto-pause, like iPhone Mirroring: after 10 minutes without a click, key or scroll in the window
+
+    private var idleWatch: Timer?
+    static let idleLimit: TimeInterval = 600
+    func startIdleWatch() {
+        idleWatch?.invalidate()
+        idleWatch = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] t in
+            guard let self, self.session != nil, self.mirror?.isVisible == true else { t.invalidate(); return }
+            if Date().timeIntervalSince(ScreenView.lastInput) > App.idleLimit {
+                clog("paused: no use for 10 minutes")
+                t.invalidate()
+                self.closeMirror()
+            }
+        }
+    }
+
+    let hangWatch = HangWatch()
     var openedOnConnect = false
 
     func reveal() {
@@ -1581,6 +1764,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.invalidateShadow()
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
+        startInUseNotice(s.serial)
+        ScreenView.lastInput = Date()
+        startIdleWatch()
         startUseWatcher(s.serial)
         startScreenWatch(s)   // every phone: the window needs to know when it's locked (swipe up to unlock)
         // Opened because the phone just connected: unlock it with Touch ID right away, like iPhone Mirroring.
@@ -1687,13 +1873,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let s = session, !inUseWait else { return }
         stopUseWatcher()
         inUseWait = true
-        clog("phone picked up: pausing mirroring")
+        clog("phone picked up: pausing mirroring and locking it")
+        companion.unlockCancelled = true          // an unlock from the Mac in progress stops before typing anything
+        companion.unlockPrompt?.invalidate()
         s.onEnd = nil
-        s.displayPower(true)                     // light the phone's own screen
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            s.key(224)                           // WAKEUP, in case the power press put it to sleep
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { s.stop() }
+        // Like an iPhone in iPhone Mirroring, the phone stays locked: whoever picked it up sees the lock screen,
+        // and you unlock it with your own fingerprint or PIN to take it back.
+        s.displayPower(true)                     // its own screen back on
+        // Locked on the phone's real screen (display 0): on Android 15+ the mirror is a separate virtual
+        // display, and a SLEEP key sent through it doesn't lock the phone.
+        let serial = s.serial
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = Session.adb(["-s", serial, "shell", "input keyevent 223; sleep 0.4; input keyevent 224"])   // lock, then show the lock screen
+            DispatchQueue.main.async { s.stop() }
         }
+        endInUseNotice(s.serial)
         session = nil
         mirror?.orderOut(nil)
         model.status = "\(model.name) is in use.\nLock your phone to continue here."

@@ -142,5 +142,24 @@ check(fc != nil && fc!.x == 540 && fc!.y == 1704, "face-scan mode: Enter passwor
 check(PhoneOutput.passcodeScreenUp(faceMode) == false, "face-scan mode: pad not up yet")
 check(PhoneOutput.passwordButtonCenter("<node resource-id=\"com.android.systemui:id/pinEntry\" bounds=\"[0,0][10,10]\"/>") == nil, "no Enter password button")
 
+
+// Live Activities
+let timerHead = "0x1: pkg=com.google.android.deskclock key=0|x|1|null|1: Notification(channel=Timers flags=ONGOING_EVENT|NO_CLEAR|FOREGROUND_SERVICE category=alarm)"
+let timerLines = ["  android.template=String (android.app.Notification$DecoratedCustomViewStyle)", "  android.showChronometer=Boolean (true)",
+                  "  android.chronometerCountDown=Boolean (true)", "  android.progress=Integer (0)", "  android.progressMax=Integer (0)"]
+let timer = PhoneOutput.liveActivity(head: timerHead, lines: timerLines)
+check(timer?.chronometer == true && timer?.countDown == true, "running timer is a Live Activity")
+check(PhoneOutput.liveActivity(head: "flags=ONGOING_EVENT|FOREGROUND_SERVICE", lines: ["android.template=String (android.app.Notification$BigTextStyle)",
+      "android.showChronometer=Boolean (false)", "android.progress=Integer (0)"]) == nil, "background service notice isn't")
+check(PhoneOutput.liveActivity(head: "flags=ONGOING_EVENT|FOREGROUND_SERVICE", lines: ["android.template=String (android.app.Notification$MediaStyle)",
+      "android.showChronometer=Boolean (true)"]) == nil, "media isn't (Now Playing has it)")
+check(PhoneOutput.liveActivity(head: "flags=ONGOING_EVENT", lines: ["android.progress=Integer (40)", "android.progressMax=Integer (100)"])?.progress == 40, "download progress is")
+check(PhoneOutput.liveActivity(head: "flags=ONGOING_EVENT|PROMOTED_ONGOING", lines: []) != nil, "Android 16 Live Update is")
+check(PhoneOutput.liveActivity(head: "flags=AUTO_CANCEL", lines: ["android.showChronometer=Boolean (true)"]) == nil, "not ongoing isn't")
+let t0 = Date(timeIntervalSince1970: 1000)
+check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 1_065_000, chronometer: true, countDown: true, progress: 0, progressMax: 0).status(now: t0) == "1:05", "countdown shows 1:05")
+check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 10_000_000 - 3_725_000, chronometer: true, countDown: false, progress: 0, progressMax: 0).status(now: Date(timeIntervalSince1970: 10_000)) == "1:02:05", "stopwatch shows 1:02:05")
+check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 0, chronometer: false, countDown: false, progress: 3, progressMax: 4).status() == "75%", "progress shows 75%")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

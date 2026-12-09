@@ -196,3 +196,55 @@ enum PhoneOutput {
         output.contains("SecurityException") || output.contains("Permission Denial")
     }
 }
+
+// MARK: - Live Activities
+
+struct LiveActivity: Equatable {
+    var key, pkg, title, text: String
+    var when: Double          // ms since 1970 (the notification's time; a timer's end, a stopwatch's start)
+    var chronometer: Bool     // shows a running clock
+    var countDown: Bool       // ...counting down to `when`
+    var progress: Int, progressMax: Int
+
+    // The short live text in the menu bar: a running clock, a percentage, or the start of its title.
+        func status(now: Date = Date()) -> String {
+            let a = self
+            if a.chronometer, a.when > 0 {
+                let secs = max(0, Int((a.countDown ? a.when / 1000 - now.timeIntervalSince1970 : now.timeIntervalSince1970 - a.when / 1000).rounded()))
+                return secs >= 3600 ? String(format: "%d:%02d:%02d", secs / 3600, secs / 60 % 60, secs % 60)
+                                    : String(format: "%d:%02d", secs / 60, secs % 60)
+            }
+            if a.progressMax > 0 { return "\(min(100, a.progress * 100 / a.progressMax))%" }
+            let t = a.title.isEmpty ? a.text : a.title
+            return t.count > 18 ? String(t.prefix(17)) + "…" : t
+        }
+}
+
+extension PhoneOutput {
+    // Is this notification (its dumpsys header and fields) a Live Activity? Ongoing and live (a running clock,
+    // a progress bar, navigation), or promoted by Android 16 as a Live Update. Not media (Now Playing has those)
+    // and not plain "app is running" background notices.
+    static func liveActivity(head: String, lines: [String]) -> (chronometer: Bool, countDown: Bool, progress: Int, max: Int)? {
+        func value(_ name: String) -> String? {
+            for l in lines {
+                let t = l.trimmingCharacters(in: .whitespaces)
+                guard t.hasPrefix(name + "="), let open = t.firstIndex(of: "(") else { continue }
+                return String(t[t.index(after: open)...].prefix { $0 != ")" })
+            }
+            return nil
+        }
+        let flags: String = head.range(of: "flags=").map { String(head[$0.upperBound...].prefix { $0 != " " && $0 != ")" }) } ?? ""
+        let hex = flags.hasPrefix("0x") ? Int(flags.dropFirst(2), radix: 16) ?? 0 : 0
+        let promoted = flags.contains("PROMOTED_ONGOING") || hex & 0x40000 != 0
+        let ongoing = flags.contains("ONGOING_EVENT") || hex & 0x2 != 0
+        guard promoted || ongoing else { return nil }
+        if (value("android.template") ?? "").contains("MediaStyle") { return nil }
+        let category: String = head.range(of: "category=").map { String(head[$0.upperBound...].prefix { $0 != " " && $0 != ")" }) } ?? ""
+        let chrono = value("android.showChronometer") == "true"
+        let down = value("android.chronometerCountDown") == "true"
+        let progress = Int(value("android.progress") ?? "") ?? 0, max = Int(value("android.progressMax") ?? "") ?? 0
+        let live = promoted || chrono || max > 0 || ["navigation", "progress", "stopwatch", "alarm"].contains(category)
+        return live ? (chrono, down, progress, max) : nil
+    }
+}
+

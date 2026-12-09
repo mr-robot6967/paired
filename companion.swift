@@ -228,7 +228,13 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 }
             }
             DispatchQueue.main.async { self.updateStatusIcon() }
-            if before == nil, let s = serial { maybeOpenOnConnect(s) }
+            if before == nil, let s = serial {
+                maybeOpenOnConnect(s)
+                // The wallpaper for "Connecting to…" next time (it may have changed): in the background.
+                DispatchQueue.global(qos: .utility).async {
+                    if let image = Wallpaper.fetch(serial: s) { DispatchQueue.main.async { self.app?.model.wallpaper = image } }
+                }
+            }
         }
         guard let s = serial else {
             DispatchQueue.main.async { self.battery = ""; self.batteryLevel = nil; self.updateStatusIcon() }
@@ -452,6 +458,12 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private var callDetail = ""
+    lazy var liveActivities: LiveActivities = {
+        let l = LiveActivities()
+        l.open = { [weak self] pkg in self?.app?.openMirror(app: pkg) }
+        return l
+    }()
+    @objc func toggleLiveActivities() { LiveActivities.enabled.toggle(); if !LiveActivities.enabled { liveActivities.update([]) } }
     // This call stays on the phone: it began while you were using the phone, you dialled it there, or you
     // answered it there. Nothing about it shows or plays on the Mac.
     private var callOnPhone = false
@@ -565,10 +577,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private func checkNotifications(_ s: String) {
-        let out = adb(["-s", s, "shell", "dumpsys notification --noredact | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=|when=|mIntercept='"])
+        let out = adb(["-s", s, "shell", "dumpsys notification --noredact | grep -E 'NotificationRecord\\(|android\\.title=|android\\.text=|android\\.bigText=|when=|mIntercept=|android\\.(showChronometer|chronometerCountDown|progress|progressMax|template)='"])
         guard out.contains("NotificationRecord(") else { return }
         var fresh: [(key: String, phoneKey: String, pkg: String, title: String, text: String)] = []
         var live = Set<String>()
+        var liveNow: [LiveActivity] = []
+        defer {   // Live Activities in the menu bar, whatever else happens below
+            AppIcons.fetch(liveNow.map(\.pkg), serial: s)
+            DispatchQueue.main.async { self.liveActivities.update(liveNow) }
+        }
         for block in out.components(separatedBy: "NotificationRecord(").dropFirst() {
             let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             let head = lines.first ?? ""
@@ -578,7 +595,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             }
             guard let pkg = after("pkg=", in: head), let key = after("key=", in: head) else { continue }
             if Companion.skip.contains(pkg) { continue }
-            if PhoneOutput.isBackgroundNotification(head) { continue }
+            if pkg == "com.android.shell", key.contains("|paired_") { continue }   // Paired's own notices on the phone
             let intercepted = lines.contains { $0.trimmingCharacters(in: .whitespaces) == "mIntercept=true" }
             func extra(_ name: String) -> String? {
                 for l in lines.prefix(80) {
@@ -593,6 +610,13 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             let when = lines.prefix(40).first { $0.contains("when=") }.flatMap { after("when=", in: $0) } ?? ""
             let title = extra("android.title") ?? ""
             let text = extra("android.bigText") ?? extra("android.text") ?? ""
+            if let live = PhoneOutput.liveActivity(head: head, lines: lines), !(title.isEmpty && text.isEmpty) {
+                let ms = Double(when.split(separator: "/").first ?? "") ?? 0
+                liveNow.append(LiveActivity(key: key, pkg: pkg, title: title, text: text, when: ms, chronometer: live.chronometer,
+                                            countDown: live.countDown, progress: live.progress, progressMax: live.max))
+                continue
+            }
+            if PhoneOutput.isBackgroundNotification(head) { continue }
             if title.isEmpty && text.isEmpty { continue }
             live.insert(key)
             let id = "\(key)|\(when)|\(text.hashValue)"
@@ -1463,9 +1487,11 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
         settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
         settings.addItem(toggle("Show Notifications as the Phone App", #selector(toggleNotifiers), Notifiers.enabled))
+        settings.addItem(toggle("Show Live Activities in the Menu Bar", #selector(toggleLiveActivities), LiveActivities.enabled))
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
         settings.addItem(.separator())
         settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
+        settings.addItem(toggle("Unlock Without Asking for Touch ID", #selector(toggleAuthenticateAutomatically), UnlockStore.authenticateAutomatically))
         if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
         settings.addItem(.separator())
         settings.addItem(toggle("Open When Phone Connects", #selector(toggleOpenOnConnect), openOnConnect))

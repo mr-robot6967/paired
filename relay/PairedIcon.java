@@ -54,6 +54,14 @@ public final class PairedIcon {
         Method getInfo = pm.getClass().getMethod("getApplicationInfo", String.class, int.class);
         Method getLabel = pm.getClass().getMethod("getApplicationLabel", appInfo);
 
+        // "wallpaper" instead of package names: the phone's wallpaper (lock screen's if it has its own), for
+        // Paired's "Connecting to…" window. Reading it is allowed for adb's shell user (READ_WALLPAPER_INTERNAL).
+        if (args.length > 1 && args[1].equals("wallpaper")) {
+            System.out.println("wallpaper " + wallpaper(context, size, bitmap, config, canvasClass, format, argb, png));
+            System.out.flush();
+            System.exit(0);
+        }
+
         for (int i = 1; i < args.length; i++) {
             String pkg = args[i];
             try {
@@ -83,5 +91,46 @@ public final class PairedIcon {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static Object enumValue(Class<?> type, String name) {
         return Enum.valueOf((Class) type, name);
+    }
+
+    private static String wallpaper(Object context, int width, Class<?> bitmap, Class<?> config, Class<?> canvasClass,
+                                    Class<?> format, Object argb, Object png) {
+        try {
+            // Straight from the wallpaper service, naming adb's own package as the caller (WallpaperManager would
+            // say "android", which this uid doesn't own). Lock-screen wallpaper first, else the home one.
+            Object binder = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "wallpaper");
+            Class<?> stub = Class.forName("android.app.IWallpaperManager$Stub");
+            Object service = stub.getMethod("asInterface", Class.forName("android.os.IBinder")).invoke(null, binder);
+            Class<?> callback = Class.forName("android.app.IWallpaperManagerCallback");
+            Class<?> bundle = Class.forName("android.os.Bundle");
+            Object fd = null;
+            for (int which : new int[] { 2, 1 }) {   // FLAG_LOCK, FLAG_SYSTEM
+                try {
+                    Method get = service.getClass().getMethod("getWallpaperWithFeature", String.class, String.class, callback,
+                            int.class, bundle, int.class, boolean.class);
+                    fd = get.invoke(service, "com.android.shell", null, null, which, bundle.newInstance(), 0, true);
+                } catch (NoSuchMethodException older) {
+                    Method get = service.getClass().getMethod("getWallpaper", String.class, callback, int.class, bundle, int.class);
+                    fd = get.invoke(service, "com.android.shell", null, which, bundle.newInstance(), 0);
+                }
+                if (fd != null) break;
+            }
+            if (fd == null) return "-";
+            Object descriptor = fd.getClass().getMethod("getFileDescriptor").invoke(fd);
+            Class<?> factory = Class.forName("android.graphics.BitmapFactory");
+            Object full = factory.getMethod("decodeFileDescriptor", java.io.FileDescriptor.class).invoke(null, descriptor);
+            fd.getClass().getMethod("close").invoke(fd);
+            if (full == null) return "-";
+            int w = (Integer) bitmap.getMethod("getWidth").invoke(full), h = (Integer) bitmap.getMethod("getHeight").invoke(full);
+            int outW = Math.min(width, w), outH = Math.max(1, Math.round((float) h * outW / w));
+            Object bmp = bitmap.getMethod("createScaledBitmap", bitmap, int.class, int.class, boolean.class).invoke(null, full, outW, outH, true);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bitmap.getMethod("compress", format, int.class, OutputStream.class).invoke(bmp, png, 90, out);
+            return Base64.getEncoder().encodeToString(out.toByteArray());
+        } catch (Throwable t) {
+            Throwable c = t.getCause() != null ? t.getCause() : t;
+            System.err.println("wallpaper: " + c);
+            return "-";
+        }
     }
 }

@@ -8,6 +8,10 @@ import Security
 // The saved PIN, in the Mac's login keychain, one per phone. It is tied to the pairing secret on the phone (see
 // Session.tokenPath): a serial number can be faked, so it alone never gets the PIN.
 enum UnlockStore {
+    static var authenticateAutomatically: Bool {
+        get { UserDefaults.standard.bool(forKey: "authenticateAutomatically") }
+        set { UserDefaults.standard.set(newValue, forKey: "authenticateAutomatically") }
+    }
     static func fingerprint(_ token: String) -> String {
         SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -131,8 +135,10 @@ extension Companion {
             return
         }
 
-        // Ask for Touch ID, and meanwhile bring up the keypad (that reveals nothing).
-        clog("unlock: asking for Touch ID")
+        // Ask for Touch ID, and meanwhile bring up the keypad (that reveals nothing). With "Authenticate
+        // Automatically" (iPhone Mirroring's option), an unlocked Mac is proof enough: no prompt.
+        let automatic = UnlockStore.authenticateAutomatically && !Companion.macLocked()
+        clog(automatic ? "unlock: authenticating automatically (Mac is unlocked)" : "unlock: asking for Touch ID")
         let done = DispatchSemaphore(value: 0)
         var allowed = false
         let context = LAContext()   // kept alive until answered: releasing it cancels the prompt
@@ -143,6 +149,7 @@ extension Companion {
         let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
             ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
         context.localizedFallbackTitle = "Use Password"
+        if automatic { allowed = true; done.signal() } else {
         context.evaluatePolicy(policy, localizedReason: "unlock your phone") { ok, err in
             if !ok, policy == .deviceOwnerAuthenticationWithBiometrics, (err as? LAError)?.code == .userFallback {
                 // "Use Password": ask with the Mac password instead.
@@ -152,6 +159,7 @@ extension Companion {
                 return
             }
             allowed = ok; done.signal()
+        }
         }
         let screen = PhoneOutput.screenSize(shell("wm size"))
         let padKey = "keypad.\(phone).\(screen.map { "\(Int($0.w))x\(Int($0.h))" } ?? "?")"
@@ -320,11 +328,26 @@ extension Companion {
     }
 
     // ⌘L: like pressing the phone's power button, screen off and locked.
+    // iPhone Mirroring's "Ask Every Time" / "Authenticate Automatically". Switching to automatic needs your
+    // Touch ID or Mac password, so someone else at your Mac can't turn it on.
+    @objc func toggleAuthenticateAutomatically() {
+        if UnlockStore.authenticateAutomatically { UnlockStore.authenticateAutomatically = false; return }
+        let ctx = LAContext()
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "unlock your phone without asking each time") { ok, _ in
+            DispatchQueue.main.async {
+                withExtendedLifetime(ctx) {}
+                if ok { UnlockStore.authenticateAutomatically = true; clog("unlock: authenticate automatically on") }
+            }
+        }
+    }
+
     @objc func lockPhone() {
         unlockCancelled = true   // an unlock in progress stops before entering anything
         unlockPrompt?.invalidate()   // and its Touch ID prompt closes
-        guard let s = app?.session ?? link else { return }
-        DispatchQueue.main.async { s.key(223) }   // KEYCODE_SLEEP
+        guard let serial = app?.session?.serial ?? link?.serial ?? serial else { return }
+        // On the phone's real screen: with the window open, keys sent through the mirror go to its virtual display
+        // (Android 15+), where SLEEP doesn't lock the phone.
+        DispatchQueue.global(qos: .userInitiated).async { _ = Session.adb(["-s", serial, "shell", "input keyevent 223"]) }
         clog("phone locked from the Mac")
     }
 

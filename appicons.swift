@@ -95,7 +95,7 @@ enum Notifiers {
         lock.lock(); defer { lock.unlock() }
         let app = root.appendingPathComponent(pkg + ".app")
         let stamp = app.appendingPathComponent("Contents/Resources/template.md5")
-        let sum = Session.md5(template) + "|" + name
+        let sum = Session.md5(template) + "|" + name + "|badge1"
         if (try? String(contentsOf: stamp, encoding: .utf8)) == sum { return app }
 
         let fm = FileManager.default
@@ -114,12 +114,45 @@ enum Notifiers {
             "LSMinimumSystemVersion": "12.0", "PairedPackage": pkg, "NSHighResolutionCapable": true,
         ]
         (plist as NSDictionary).write(to: app.appendingPathComponent("Contents/Info.plist"), atomically: true)
-        guard run("/usr/bin/sips", ["-s", "format", "icns", icon.path, "--out", res.appendingPathComponent("AppIcon.icns").path]) == 0 else { return nil }
+        let badgedIcon = badged(icon) ?? icon
+        defer { if badgedIcon != icon { try? fm.removeItem(at: badgedIcon) } }
+        guard run("/usr/bin/sips", ["-s", "format", "icns", badgedIcon.path, "--out", res.appendingPathComponent("AppIcon.icns").path]) == 0 else { return nil }
         let identity = run("/usr/bin/security", ["find-certificate", "-c", "Paired Code Signing"]) == 0 ? "Paired Code Signing" : "-"
         guard run("/usr/bin/codesign", ["--force", "-s", identity, "--identifier", id, app.path]) == 0 else { return nil }
         _ = run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", app.path])
         try? sum.write(to: stamp, atomically: true, encoding: .utf8)
         return app
+    }
+
+    // The app's icon with a small phone badge in its corner, like iPhone notifications on a Mac: these come
+    // from the phone, not from an app on this Mac.
+    private static func badged(_ icon: URL) -> URL? {
+        guard let base = NSImage(contentsOf: icon) else { return nil }
+        let size = 512
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let full = NSRect(x: 0, y: 0, width: size, height: size)
+        base.draw(in: full.insetBy(dx: 26, dy: 26))   // a little smaller, so the badge sits on its corner
+        let d: CGFloat = 196, badge = NSRect(x: CGFloat(size) - d - 6, y: 6, width: d, height: d)
+        NSGraphicsContext.current?.cgContext.setShadow(offset: CGSize(width: 0, height: -3), blur: 10, color: NSColor.black.withAlphaComponent(0.3).cgColor)
+        NSColor(white: 0.97, alpha: 1).setFill()
+        NSBezierPath(ovalIn: badge).fill()
+        NSGraphicsContext.current?.cgContext.setShadow(offset: .zero, blur: 0, color: nil)
+        let config = NSImage.SymbolConfiguration(pointSize: 104, weight: .semibold)
+        if let phone = NSImage(systemSymbolName: "smartphone", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+            let tinted = NSImage(size: phone.size, flipped: false) { r in
+                phone.draw(in: r); NSColor(white: 0.18, alpha: 1).set(); r.fill(using: .sourceAtop); return true
+            }
+            let s = tinted.size
+            tinted.draw(in: NSRect(x: badge.midX - s.width / 2, y: badge.midY - s.height / 2, width: s.width, height: s.height))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("paired-badged-\(UUID().uuidString).png")
+        return (try? png.write(to: out)) != nil ? out : nil
     }
 
     static func post(_ app: URL, id: String, title: String, body: String, sound: Bool) {
