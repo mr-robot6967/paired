@@ -608,6 +608,21 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
+    @objc func setUpUnlock() { PhoneUnlock.showSetup(phoneName: app?.model.name ?? "your phone"); updateStatusIcon() }
+    @objc func toggleAutoUnlock() { PhoneUnlock.automatic.toggle() }
+    @objc func unlockFromMenu() { unlockPhone() }
+
+    // Touch ID, then the phone's passcode on its lock screen. `auto`: opened the mirror on a locked phone.
+    func unlockPhone(auto: Bool = false) {
+        guard let s = serial ?? app?.session?.serial else { return }
+        if auto && !PhoneUnlock.hasPasscode { return }
+        PhoneUnlock.unlock(serial: s, phoneName: app?.model.name ?? "your phone",
+                           typer: { [weak self] in self?.app?.session ?? self?.link }) { problem in
+            guard let problem else { return }
+            if auto && problem.contains("cancelled") { return }   // you chose not to; no need to say so
+            PhoneUnlock.info("Phone not unlocked", problem)
+        }
+    }
     @objc func installUpdate() { updater.install() }
     @objc func checkUpdates() { updater.check(userInitiated: true) }
     @objc func toggleAutoUpdate() { updater.automatic.toggle() }
@@ -1220,6 +1235,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         menu.addItem(item("Sketch on Phone", "scribble", #selector(sketchOnPhone), enabled: ready))
 
         menu.addItem(.separator())
+        if PhoneUnlock.hasPasscode {
+            menu.addItem(item("Unlock Phone", "lock.open.fill", #selector(unlockFromMenu), enabled: ready))
+        }
         menu.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
         if requireBluetooth && !nearby {
             menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))
@@ -1232,6 +1250,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
         settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
+        settings.addItem(.separator())
+        settings.addItem(.separator())
+        let unlockSetup = NSMenuItem(title: PhoneUnlock.hasPasscode ? "Change Phone Passcode for Touch ID…" : "Unlock Phone with Touch ID…",
+                                     action: #selector(setUpUnlock), keyEquivalent: "")
+        unlockSetup.target = self
+        settings.addItem(unlockSetup)
+        if PhoneUnlock.hasPasscode {
+            settings.addItem(toggle("Unlock When Mirroring Starts", #selector(toggleAutoUnlock), PhoneUnlock.automatic))
+        }
         settings.addItem(.separator())
         settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
         settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))

@@ -1157,6 +1157,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.submenu = sub; menu.addItem(item)
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
         phoneMenu.addItem(withTitle: "Phone (Contacts & Keypad)…", action: #selector(goDialer), keyEquivalent: "k").target = self
+        phoneMenu.addItem(withTitle: "Unlock with Touch ID", action: #selector(goUnlock), keyEquivalent: "u").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
                                   ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
@@ -1267,6 +1268,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
+    @objc func goUnlock() {
+        if !PhoneUnlock.hasPasscode { PhoneUnlock.showSetup(phoneName: model.name) }
+        companion.unlockPhone()
+    }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }
@@ -1468,6 +1473,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
+        if PhoneUnlock.automatic && PhoneUnlock.hasPasscode { companion.unlockPhone(auto: true) }   // like iPhone Mirroring
     }
 
     // MARK: one place at a time, like iPhone Mirroring

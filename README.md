@@ -28,6 +28,7 @@ Not affiliated with Apple or Google.
 | **Now Playing** | Phone media in the menu bar, with play / pause / skip. |
 | **Battery** | Phone battery in the menu bar. |
 | **Connection** | The menu bar shows how the phone is reached: USB, Same Wi-Fi, or Mobile data / Other Wi-Fi (may lag). Over slow links Paired switches to a lighter stream automatically. |
+| **Unlock with Touch ID** | Save your phone's passcode once (Settings → Unlock Phone with Touch ID). When your phone is locked, Paired asks for your Mac's Touch ID, then unlocks the phone, automatically when you open it here or with ⌘U. The passcode stays in your Mac's Keychain. |
 | **Proximity** | Optional: only works while the phone is in Bluetooth range of the Mac, like Continuity. |
 | **Find My** | Opens Google Find Hub. |
 
@@ -80,6 +81,7 @@ Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
 - **Pairing secret.** While the phone is plugged in, Paired stores a random secret in a file only the phone's debugging shell can read. Every wireless connection must match it, so another device can't pose as your phone.
 - **Finding the phone on Wi-Fi** (without Tailscale): Paired checks the local network for the phone only on networks where it has seen your phone before, and never retries a device that isn't yours.
 - **Direct Wi-Fi channel.** For mirroring and call audio, a small relay on the phone accepts connections only with a one-time secret made for that session, stops listening after 30 seconds, and exits when the session ends.
+- **Phone passcode.** Kept only in your Mac's login Keychain, used only after Touch ID (or your Mac password), and typed on the phone over Paired's own connection: never in a command line, log or the clipboard. It isn't synced with iCloud Keychain: macOS only allows that for apps signed with a paid Apple developer identity.
 - Like iPhone Mirroring, locking your Mac (or its screen sleeping) ends mirroring, so the phone can lock itself.
 - Paired talks to the phone through `adb`. When the phone is plugged in, Paired turns on **wireless debugging on port 5555** so it can reach the phone without the cable. Only computers you've approved on the phone (RSA key prompt) can connect, but the port is open on every network the phone joins. Restarting the phone turns it off; plugging it into the Mac turns it back on. If you don't want this, don't use Paired on untrusted networks, or turn off USB debugging when you're done.
 - Notification text is read from the phone over `adb` and shown only as local Mac notifications. Turn off **Show Message Previews** in the menu bar to hide message text.
