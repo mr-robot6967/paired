@@ -1268,10 +1268,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
-    @objc func goUnlock() {
-        if !PhoneUnlock.hasPasscode { PhoneUnlock.showSetup(phoneName: model.name) }
-        companion.unlockPhone()
-    }
+    @objc func goUnlock() { companion.unlockFromMenu() }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }
@@ -1473,7 +1470,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
-        if PhoneUnlock.automatic && PhoneUnlock.hasPasscode { companion.unlockPhone(auto: true) }   // like iPhone Mirroring
+        if PhoneUnlock.automatic { companion.unlockPhone(auto: true) }   // like iPhone Mirroring (offers setup if no passcode)
     }
 
     // MARK: one place at a time, like iPhone Mirroring

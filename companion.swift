@@ -608,14 +608,39 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
-    @objc func setUpUnlock() { PhoneUnlock.showSetup(phoneName: app?.model.name ?? "your phone"); updateStatusIcon() }
+    @objc func setUpUnlock() {
+        let had = PhoneUnlock.hasPasscode
+        PhoneUnlock.showSetup(phoneName: app?.model.name ?? "your phone")
+        updateStatusIcon()
+        if !had && PhoneUnlock.hasPasscode { unlockPhone() }   // just saved: show it working right away
+    }
     @objc func toggleAutoUnlock() { PhoneUnlock.automatic.toggle() }
-    @objc func unlockFromMenu() { unlockPhone() }
+    @objc func unlockFromMenu() {
+        if PhoneUnlock.hasPasscode { unlockPhone() } else { setUpUnlock() }
+    }
+
+    // Opened the phone while it's locked and no passcode is saved: offer Touch ID unlock once.
+    private func offerUnlockSetup(_ s: String) {
+        guard !UserDefaults.standard.bool(forKey: "unlockOffered") else { return }
+        DispatchQueue.global().async {
+            guard PhoneUnlock.isLocked(s) else { return }
+            DispatchQueue.main.async {
+                UserDefaults.standard.set(true, forKey: "unlockOffered")
+                let a = NSAlert()
+                a.messageText = "Unlock your phone with Touch ID?"
+                a.informativeText = "Save your phone's passcode once, and Paired unlocks it with your Mac's Touch ID whenever you open it here."
+                a.addButton(withTitle: "Set Up")
+                a.addButton(withTitle: "Not Now")
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() == .alertFirstButtonReturn { self.setUpUnlock() }
+            }
+        }
+    }
 
     // Touch ID, then the phone's passcode on its lock screen. `auto`: opened the mirror on a locked phone.
     func unlockPhone(auto: Bool = false) {
         guard let s = serial ?? app?.session?.serial else { return }
-        if auto && !PhoneUnlock.hasPasscode { return }
+        if auto && !PhoneUnlock.hasPasscode { offerUnlockSetup(s); return }
         PhoneUnlock.unlock(serial: s, phoneName: app?.model.name ?? "your phone",
                            typer: { [weak self] in self?.app?.session ?? self?.link }) { problem in
             guard let problem else { return }
@@ -1235,9 +1260,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         menu.addItem(item("Sketch on Phone", "scribble", #selector(sketchOnPhone), enabled: ready))
 
         menu.addItem(.separator())
-        if PhoneUnlock.hasPasscode {
-            menu.addItem(item("Unlock Phone", "lock.open.fill", #selector(unlockFromMenu), enabled: ready))
-        }
+        menu.addItem(item("Unlock Phone with Touch ID", "lock.open.fill", #selector(unlockFromMenu), enabled: ready))
         menu.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
         if requireBluetooth && !nearby {
             menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))
