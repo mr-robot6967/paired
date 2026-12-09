@@ -16,9 +16,43 @@ let SERVER_JAR = BREW + "/share/scrcpy/scrcpy-server"
 
 // MARK: - Shared state for the SwiftUI parts
 
+// Over the mirror while the phone is locked (its passcode screen can't be captured, so it would just look black).
+struct LockOverlay: View {
+    @ObservedObject var model: Model
+    var unlock: () -> Void
+    var body: some View {
+        ZStack {
+            if model.locked {
+                Rectangle().fill(.ultraThinMaterial)
+                VStack(spacing: 10) {
+                    Image(systemName: "lock.fill").font(.system(size: 30, weight: .medium)).foregroundStyle(.secondary)
+                    Text("\(model.name) is locked").font(.system(size: 15, weight: .semibold)).multilineTextAlignment(.center)
+                    Text("Use Touch ID to unlock it here.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Button(action: unlock) {
+                        Label("Unlock with Touch ID", systemImage: "touchid").padding(.horizontal, 6)
+                    }
+                    .controlSize(.large)
+                    .modifier(ProminentButton())
+                    .padding(.top, 8)
+                }
+                .padding(24)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.25), value: model.locked)
+    }
+}
+
+private struct ProminentButton: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) { content.buttonStyle(.glassProminent) } else { content.buttonStyle(.borderedProminent) }
+    }
+}
+
 final class Model: ObservableObject {
     @Published var name = UserDefaults.standard.string(forKey: "name") ?? "Phone"
     @Published var status = "Looking for your phone…"
+    @Published var locked = false        // the phone's lock screen is up while mirroring
     @Published var shown = false
     @Published var toolbar = false
 }
@@ -1271,6 +1305,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func goDialer() { companion.openDialer() }
     @objc func goUnlock() { companion.unlockFromMenu() }
     @objc func goLock() { companion.lockPhone() }
+
+    // The phone locked or unlocked (live from its event log, or checked when the mirror opens).
+    var lockOverlay: NSView?
+    var lockedFromMac = Date.distantPast
+    private func lockOverlayOnly(_ locked: Bool) {   // show/hide without prompting (reveal already prompted)
+        model.locked = locked && session != nil
+        lockOverlay?.isHidden = !model.locked
+    }
+
+    func phoneLockChanged(_ locked: Bool) {
+        let mirroring = session != nil && mirror?.isVisible == true
+        let was = model.locked
+        model.locked = locked && mirroring
+        lockOverlay?.isHidden = !model.locked
+        // Locked by itself while you're using it here (e.g. screen timeout): offer Touch ID right away.
+        // Not when you just locked it from the Mac on purpose.
+        if model.locked && !was && mirror?.isKeyWindow == true && Date().timeIntervalSince(lockedFromMac) > 5
+            && PhoneUnlock.automatic && PhoneUnlock.hasPasscode {
+            companion.unlockPhone(auto: true)
+        }
+    }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }
@@ -1411,10 +1466,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             recents: { [weak self] in self?.session?.key(187) },
             apps: { [weak self] in self?.session?.allApps() },
             notifications: { [weak self] in self?.session?.notifications() }))
+        let lockCover = NSHostingView(rootView: LockOverlay(model: model, unlock: { [weak self] in self?.companion.unlockFromMenu() }))
+        lockCover.isHidden = true
+        lockOverlay = lockCover
         root.addSubview(drag)
         root.addSubview(sv)
+        root.addSubview(lockCover)
         root.addSubview(bar)
-        for v in [drag, sv, bar] { v.translatesAutoresizingMaskIntoConstraints = false }
+        for v in [drag, sv, bar, lockCover] { v.translatesAutoresizingMaskIntoConstraints = false }
         NSLayoutConstraint.activate([
             drag.topAnchor.constraint(equalTo: root.topAnchor),
             drag.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -1427,6 +1486,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             bar.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
             bar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.86),
+            lockCover.topAnchor.constraint(equalTo: sv.topAnchor),
+            lockCover.leadingAnchor.constraint(equalTo: sv.leadingAnchor),
+            lockCover.trailingAnchor.constraint(equalTo: sv.trailingAnchor),
+            lockCover.bottomAnchor.constraint(equalTo: sv.bottomAnchor),
         ])
         root.onHover = { [weak self] on in self?.model.toolbar = on }
         sv.onDrop = { [weak self] urls in self?.companion.send(urls) }
@@ -1473,6 +1536,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
         if PhoneUnlock.automatic { companion.unlockPhone(auto: true) }   // like iPhone Mirroring (offers setup if no passcode)
+        let serialForLock = s.serial
+        DispatchQueue.global().async { [weak self] in
+            let locked = PhoneUnlock.isLocked(serialForLock)
+            DispatchQueue.main.async { self?.lockOverlayOnly(locked) }
+        }
     }
 
     // MARK: one place at a time, like iPhone Mirroring

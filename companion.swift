@@ -263,13 +263,21 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         _ = adb(["-s", s, "shell", "pkill -f 'logcat -b event[s] -T 1'"])
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: ADB)
-        p.arguments = ["-s", s, "shell", "logcat -b events -T 1 | grep --line-buffered -E 'notification_(enqueue|canceled)'"]
+        p.arguments = ["-s", s, "shell", "logcat -b events -T 1 | grep --line-buffered -E 'notification_(enqueue|canceled)|wm_set_keyguard_shown: \\[0,'"]
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
-            if h.availableData.isEmpty { h.readabilityHandler = nil; return }
-            self?.eventArrived(s)
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil; return }
+            let text = String(decoding: data, as: UTF8.self)
+            // "wm_set_keyguard_shown: [0,1,..." -> display 0's lock screen is up (1) or gone (0).
+            if let line = text.components(separatedBy: "\n").last(where: { $0.contains("wm_set_keyguard_shown: [0,") }),
+               let r = line.range(of: "wm_set_keyguard_shown: [0,") {
+                let locked = line[r.upperBound...].hasPrefix("1")
+                DispatchQueue.main.async { self?.app?.phoneLockChanged(locked) }
+            }
+            if text.contains("notification_") { self?.eventArrived(s) }
         }
         guard (try? p.run()) != nil else { return }
         events = p; eventsSerial = s
@@ -618,6 +626,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     // Like pressing the phone's power button: screen off and locked.
     @objc func lockPhone() {
         guard let s = serial ?? app?.session?.serial else { return }
+        app?.lockedFromMac = Date()   // you chose to lock it: don't immediately ask to unlock
         pressKey(223)   // KEYCODE_SLEEP
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
             clog(PhoneUnlock.isLocked(s) ? "phone locked from the Mac" : "phone lock: screen off, but the phone isn't set to lock right away")
