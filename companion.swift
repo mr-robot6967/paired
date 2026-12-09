@@ -615,6 +615,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if !had && PhoneUnlock.hasPasscode { unlockPhone() }   // just saved: show it working right away
     }
     @objc func toggleAutoUnlock() { PhoneUnlock.automatic.toggle() }
+    // Like pressing the phone's power button: screen off and locked.
+    @objc func lockPhone() {
+        guard let s = serial ?? app?.session?.serial else { return }
+        pressKey(223)   // KEYCODE_SLEEP
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
+            clog(PhoneUnlock.isLocked(s) ? "phone locked from the Mac" : "phone lock: screen off, but the phone isn't set to lock right away")
+        }
+    }
+
     @objc func unlockFromMenu() {
         if PhoneUnlock.hasPasscode { unlockPhone() } else { setUpUnlock() }
     }
@@ -1261,6 +1270,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
 
         menu.addItem(.separator())
         menu.addItem(item("Unlock Phone with Touch ID", "lock.open.fill", #selector(unlockFromMenu), enabled: ready))
+        menu.addItem(item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready))
         menu.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
         if requireBluetooth && !nearby {
             menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))

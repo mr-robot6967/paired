@@ -28,7 +28,7 @@ Not affiliated with Apple or Google.
 | **Now Playing** | Phone media in the menu bar, with play / pause / skip. |
 | **Battery** | Phone battery in the menu bar. |
 | **Connection** | The menu bar shows how the phone is reached: USB, Same Wi-Fi, or Mobile data / Other Wi-Fi (may lag). Over slow links Paired switches to a lighter stream automatically. |
-| **Unlock with Touch ID** | Save your phone's passcode once (Settings → Unlock Phone with Touch ID). When your phone is locked, Paired asks for your Mac's Touch ID, then unlocks the phone, automatically when you open it here or with ⌘U. The passcode stays in your Mac's Keychain. |
+| **Unlock with Touch ID** | Save your phone's passcode once (Settings → Unlock Phone with Touch ID). When your phone is locked, Paired asks for your Mac's Touch ID, then unlocks the phone, automatically when you open it here or with ⌘U. The passcode stays in your Mac's Keychain. **Lock Phone** (menu bar, ⌘L) locks it again. |
 | **Proximity** | Optional: only works while the phone is in Bluetooth range of the Mac, like Continuity. |
 | **Find My** | Opens Google Find Hub. |
 

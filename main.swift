@@ -1158,6 +1158,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
         phoneMenu.addItem(withTitle: "Phone (Contacts & Keypad)…", action: #selector(goDialer), keyEquivalent: "k").target = self
         phoneMenu.addItem(withTitle: "Unlock with Touch ID", action: #selector(goUnlock), keyEquivalent: "u").target = self
+        phoneMenu.addItem(withTitle: "Lock Phone", action: #selector(goLock), keyEquivalent: "l").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
                                   ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
@@ -1269,6 +1270,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
     @objc func goUnlock() { companion.unlockFromMenu() }
+    @objc func goLock() { companion.lockPhone() }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }
