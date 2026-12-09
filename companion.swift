@@ -66,7 +66,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var nowPlaying: (title: String, playing: Bool)?
     private var photoWatch: String?    // newest camera file when "Take Photo" started
     private var callAudio: Session?
-    private var savedCallVolume: String?
+    private var phoneSilencer: (Process, Pipe)?   // keeps the phone silent while a call plays on the Mac
     private var markupWatch = 0
     var callAudioOn: Bool {
         get { defaults.object(forKey: "callAudio") as? Bool ?? true }
@@ -366,7 +366,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         let connected = state == 2 ? (PhoneOutput.callConnected(out) ?? true) : true
         let wasConnected = callConnected
         callConnected = connected
-        if state == 2, previous == 2, connected != wasConnected {
+        if state == 2, previous == 2, connected != wasConnected, !callOnPhone {
             let name = callName
             DispatchQueue.main.async { if connected { self.callPanel.inCall(name: name) } }
             if connected { clog("call answered") }
@@ -375,6 +375,22 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         guard state != previous else { return }
         clog("call state \(previous) -> \(state)")
         let blocked = zen == 2 || zen == 3
+
+        // Which device has the call. A call that starts while you're using the phone itself (including one you
+        // dial there) stays there; one you answer on the phone moves there (the Mac stops ringing and playing it).
+        if previous == 0 && state != 0 {
+            callOnPhone = lastDialed.isEmpty && phoneInUse(s)   // dialled from the Mac, or in its phone window: the Mac
+            answeredHere = false
+            if callOnPhone { clog("call stays on the phone (you're using it)") }
+        } else if previous == 1 && state == 2 && !answeredHere && !callOnPhone {
+            callOnPhone = true
+            clog("call answered on the phone: it stays there")
+            DispatchQueue.main.async { self.callPanel.dismiss(); self.stopCallAudio() }
+        }
+        if callOnPhone {
+            if state == 0 { callOnPhone = false; declinedHere = false; lastDialed = ""; DispatchQueue.main.async { self.stopCallAudio() } }
+            return
+        }
 
         if state == 1 || state == 2 { DispatchQueue.main.async { self.startCallAudio(s) } }
         if state == 2 { checkCallAudioHeard(s) }
@@ -436,6 +452,19 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private var callDetail = ""
+    // This call stays on the phone: it began while you were using the phone, you dialled it there, or you
+    // answered it there. Nothing about it shows or plays on the Mac.
+    private var callOnPhone = false
+    private var answeredHere = false
+
+    // You're using the phone itself: it's unlocked with its screen on, and not because the Mac is showing it.
+    // Then it keeps everything to itself (notifications, calls), like a phone in your hand should.
+    func phoneInUse(_ s: String) -> Bool {
+        let mirroring = DispatchQueue.main.sync { app?.session != nil && app?.mirror?.isVisible == true }
+        if mirroring { return false }
+        let st = adb(["-s", s, "shell", "dumpsys window policy | grep -E '^ *showing='; dumpsys power | grep -m1 mWakefulness="])
+        return PhoneOutput.lockScreenShowing(st) == false && st.contains("mWakefulness=Awake")
+    }
 
     // The caller as saved in the phone's contacts: name, number type ("mobile", "work", a custom label) and photo.
     private func contactInfo(_ s: String, _ number: String) -> (name: String?, kind: String?, photo: String?) {
@@ -494,7 +523,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         return raw
     }
 
-    func answer() { pressKey(5) }    // KEYCODE_CALL
+    func answer() { answeredHere = true; pressKey(5) }    // KEYCODE_CALL: the call plays on the Mac
     private var declinedHere = false
     func decline() { if callState == 1 { declinedHere = true }; pressKey(6) }   // KEYCODE_ENDCALL
 
@@ -584,6 +613,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if !seeded { seeded = true; clog("seeded with \(seen.count) existing notifications"); return }
         if !fresh.isEmpty { clog("new phone notifications: \(fresh.count) (mode \(modeText))") }
         if ringer == 0 || zen == 2 || zen == 3 { return }   // silent: calls only   // don't replay everything already on the phone
+        // You're using the phone: it shows them itself, and the Mac stays out of it (they count as seen).
+        if !fresh.isEmpty, phoneInUse(s) { clog("not shown on the Mac: you're using the phone"); return }
         AppIcons.fetch(fresh.prefix(5).map(\.pkg), serial: s)   // first time an app notifies: get its icon
         // Like an iPhone's "Show Previews: When Unlocked": while this Mac is locked, show just the app and
         // "Notification"; the sender and message fill in when you unlock it.
@@ -808,20 +839,25 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
     }
 
-    // Once the call is answered: if the Mac is getting the caller's voice, turn the phone's earpiece
-    // down to its minimum so you hear the call from the Mac; otherwise say so.
+    // Calls play only on the Mac: as soon as the Mac is receiving the call (the caller's voice, or the ringing tone
+    // on a call you make), the phone's own earpiece and speaker go silent (relay/PairedVoice.java). Until then
+    // the phone stays audible, so a failure on the Mac never leaves you hearing nothing.
     private func checkCallAudioHeard(_ s: String) {
-        queue.asyncAfter(deadline: .now() + 4) {
-            // Already said this phone can't share call audio: don't repeat it every call.
-            let phoneID = UserDefaults.standard.string(forKey: "phoneSerial") ?? s
-            guard self.callState == 2, !self.callAudioUnsupported.contains(phoneID), self.callAudio != nil else { return }
-            let heard = DispatchQueue.main.sync { self.callAudio?.audio?.heard ?? false }
-            clog("call audio on Mac: \(heard ? "caller audible" : "silent")")
-            if heard {
-                let v = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --get")])
-                if let r = v.range(of: "volume is ") { self.savedCallVolume = String(v[r.upperBound...].prefix { $0.isNumber }) }
-                _ = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --set 1")])
-            } else if self.callAudioOn, !UserDefaults.standard.bool(forKey: "toldCallSilent-" + phoneID) {
+        let phoneID = UserDefaults.standard.string(forKey: "phoneSerial") ?? s
+        guard !callAudioUnsupported.contains(phoneID) else { return }
+        queue.async {
+            var waited = 0.0
+            while waited < 20, self.callState == 2, self.callAudio != nil {
+                if DispatchQueue.main.sync(execute: { self.callAudio?.audio?.heard ?? false }) {
+                    clog(String(format: "call audio on Mac: caller audible after %.1f s", waited))
+                    self.silencePhone(s)
+                    return
+                }
+                usleep(250_000); waited += 0.25
+            }
+            guard self.callState == 2, self.callAudio != nil else { return }
+            clog("call audio on Mac: silent")
+            if self.callAudioOn, !UserDefaults.standard.bool(forKey: "toldCallSilent-" + phoneID) {
                 // Once per phone. Keep trying on later calls, since the caller may just have been quiet.
                 UserDefaults.standard.set(true, forKey: "toldCallSilent-" + phoneID)
                 self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
@@ -831,10 +867,41 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
     }
 
+    // Keeps the phone's call volume at 0 until the call ends (then the phone puts its own volume back).
+    private func silencePhone(_ s: String) {
+        guard phoneSilencer == nil, Session.ensureHelpers(s) else { return }
+        let p = Process(), input = Pipe(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: ADB)
+        p.arguments = ["-s", s, "shell", "CLASSPATH=\(Session.helpersPath) app_process / PairedVoice hold"]
+        p.standardInput = input
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { clog("phone sound during call: couldn't start the silencer"); return }
+        phoneSilencer = (p, input)
+        DispatchQueue.global(qos: .utility).async {
+            let line = String(data: out.fileHandleForReading.availableData, encoding: .utf8) ?? ""
+            clog(line.contains("silent") ? "phone sound during call: off, the call plays on the Mac only"
+                                         : "phone sound during call: couldn't turn it off (\(line.trimmingCharacters(in: .whitespacesAndNewlines)))")
+        }
+    }
+
     private func stopCallAudio() {
-        if let v = savedCallVolume, let s = serial {
-            savedCallVolume = nil
-            queue.async { _ = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --set \(v)")]) }
+        if let (p, input) = phoneSilencer {
+            phoneSilencer = nil
+            try? input.fileHandleForWriting.close()   // the phone puts its own call volume back and quits
+            queue.async {
+                for _ in 0 ..< 20 where p.isRunning { usleep(100_000) }
+                if p.isRunning { p.terminate() }
+                // Belt and braces: setting the volume to what it already is makes Android re-apply it.
+                if let s = self.serial {
+                    let v = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --get")])
+                    if let r = v.range(of: "volume is ") {
+                        let level = String(v[r.upperBound...].prefix { $0.isNumber })
+                        if !level.isEmpty { _ = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --set \(level)")]) }
+                    }
+                }
+                clog("phone sound during call: back on")
+            }
         }
         callAudio?.onEnd = nil
         callAudio?.stop()
