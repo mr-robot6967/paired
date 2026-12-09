@@ -70,7 +70,7 @@ Versions before 1.1.0 can't update themselves: download the latest DMG once from
 ./dmg.sh              # makes build/Paired-<version>.dmg
 ```
 
-Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks.
+Needs the Xcode Command Line Tools. No dependencies beyond Apple frameworks. Release builds are signed with the project's own "Paired Code Signing" certificate, so macOS treats each update as the same app (Keychain permissions carry over); without it, `build.sh` signs ad-hoc.
 
 `relay/` holds the small phone-side relay that carries video, sound and touches directly over Wi-Fi (instead of through adb). Its compiled `paired-relay.dex` is committed, so building Paired doesn't need Java; to rebuild it from `PairedRelay.java`, run `relay/build.sh` (needs a JDK and Android's `d8`).
 
