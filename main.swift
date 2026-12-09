@@ -3,11 +3,13 @@
 // borderless with rounded corners. Protocol: scrcpy doc/develop.md, matching server version.
 import SwiftUI
 import AppKit
+import Carbon
 import CryptoKit
 import AVFoundation
 import CoreMedia
 import QuartzCore
 import UserNotifications
+import Combine
 
 // Homebrew lives in /opt/homebrew on Apple silicon and /usr/local on Intel Macs.
 let BREW = ["/opt/homebrew", "/usr/local"].first { FileManager.default.isExecutableFile(atPath: $0 + "/bin/adb") } ?? "/opt/homebrew"
@@ -21,6 +23,25 @@ final class Model: ObservableObject {
     @Published var status = "Looking for your phone…"
     @Published var shown = false
     @Published var toolbar = false
+    @Published var controlBlocked = false
+}
+
+// Over the mirror while the phone refuses input, so ignored clicks aren't a mystery.
+struct ControlBanner: View {
+    var help: () -> Void
+    var body: some View {
+        Button(action: help) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text("Your phone is blocking clicks").font(.system(size: 12, weight: .medium))
+                Text("How to fix").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.accentColor)
+            }
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(.regularMaterial, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
 }
 
 // MARK: - Splash card
@@ -328,6 +349,8 @@ final class Session {
     let video = Video()
     var audio: Audio?
     private var videoConn: Conn?, audioConn: Conn?, controlConn: Conn?
+    var phoneLocked: Bool?   // the phone's lock screen is showing (checked every second while the window is open)
+    private(set) var lateSound: Session?   // Android 11: sound started separately, once the phone is unlocked
     private var server: Process?
     private let port = UInt16.random(in: 27200 ... 27999)
     private let scid = UInt32.random(in: 1 ... 0x7fff_ffff)
@@ -339,10 +362,11 @@ final class Session {
     var onClipboard: ((String) -> Void)?
     private var ended = false
     private(set) var frames = 0
+    private(set) var screenOnWhileLocked = false
 
     let wireless: Bool
     let controlOnly: Bool
-    let audioSource: String?   // audio-only session, e.g. "voice-call-downlink" for phone calls
+    let audioSource: String?   // audio-only session: "voice-call-downlink" for calls, "output" for phone sound
     init(serial: String, wireless: Bool, controlOnly: Bool = false, audioSource: String? = nil) {
         self.serial = serial; self.wireless = wireless; self.controlOnly = controlOnly; self.audioSource = audioSource
     }
@@ -583,17 +607,25 @@ final class Session {
     private var relayProcess: Process?
     static var relayChecked = Set<String>()
 
-    private func startRelay(socketName: String, connections: Int) {
-        guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex"),
-              let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host) else { return }
-        let remote = "/data/local/tmp/paired-relay.dex"
-        Session.serverLock.lock(); var checked = Session.relayChecked.contains(serial); Session.serverLock.unlock()
-        if checked, Session.adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" { checked = false }
+    // The phone-side helpers (relay/: direct Wi-Fi channel, app icons), copied over when missing or changed.
+    static let helpersPath = "/data/local/tmp/paired-relay.dex"
+    @discardableResult static func ensureHelpers(_ serial: String) -> Bool {
+        guard let dex = Bundle.main.path(forResource: "paired-relay", ofType: "dex") else { return false }
+        let remote = helpersPath
+        serverLock.lock(); var checked = relayChecked.contains(serial); serverLock.unlock()
+        if checked, adb(["-s", serial, "shell", "[ -f \(remote) ] && echo ok"], timeout: 10) != "ok" { checked = false }
         if !checked {
-            let remoteSum = Session.adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
-            if remoteSum != Session.md5(dex) { _ = Session.adb(["-s", serial, "push", dex, remote], timeout: 60) }
-            Session.serverLock.lock(); Session.relayChecked.insert(serial); Session.serverLock.unlock()
+            let remoteSum = adb(["-s", serial, "shell", "md5sum \(remote) 2>/dev/null"]).split(separator: " ").first.map(String.init) ?? ""
+            if remoteSum != md5(dex) { _ = adb(["-s", serial, "push", dex, remote], timeout: 60) }
+            serverLock.lock(); relayChecked.insert(serial); serverLock.unlock()
         }
+        return true
+    }
+
+    private func startRelay(socketName: String, connections: Int) {
+        guard let host = serial.split(separator: ":").first.map(String.init), Session.ipv4OK(host),
+              Session.ensureHelpers(serial) else { return }
+        let remote = Session.helpersPath
         let port = UInt16.random(in: 30000 ... 39999)
         let secret = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
         let p = Process(), out = Pipe()
@@ -676,6 +708,10 @@ final class Session {
             }
             Session.serverLock.lock(); Session.serverChecked.insert(serial); Session.serverLock.unlock()
         }
+        if !controlOnly && audioSource == nil {
+            screenOnWhileLocked = Session.adb(["-s", serial, "shell", "getprop", "ro.product.manufacturer"], timeout: 10)
+                .caseInsensitiveCompare("Xiaomi") == .orderedSame
+        }
         let socketName = String(format: "scrcpy_%08x", scid)
         _ = Session.adb(["-s", serial, "forward", "tcp:\(port)", "localabstract:\(socketName)"])
         if wireless { startRelay(socketName: socketName, connections: audioSource != nil || controlOnly ? 1 : 3) }
@@ -685,7 +721,7 @@ final class Session {
         var args = ["-s", serial, "shell", "CLASSPATH=\(remote)", "app_process", "/", "com.genymobile.scrcpy.Server", version,
                     String(format: "scid=%08x", scid), "log_level=info", "tunnel_forward=true", "clipboard_autosync=true"]
         if let src = audioSource {
-            args += ["video=false", "control=false", "audio=true", "audio_codec=raw", "audio_source=\(src)", "power_on=false", "cleanup=false"]
+            args += ["video=false", "control=false", "audio=true", "audio_codec=\(src == "output" && wireless ? "aac" : "raw")", "audio_source=\(src)", "power_on=false", "cleanup=false"]
         } else if controlOnly {
             // Just the control channel: no screen capture, and never wake the phone.
             args += ["video=false", "audio=false", "power_on=false", "cleanup=false"]
@@ -702,7 +738,7 @@ final class Session {
                      "screen_off_timeout=1800000"]
         }
         p.arguments = args
-        let logName = audioSource != nil ? "Paired-call.log" : controlOnly ? "Paired-link.log" : "Paired.log"
+        let logName = audioSource == "output" ? "Paired-sound.log" : audioSource != nil ? "Paired-call.log" : controlOnly ? "Paired-link.log" : "Paired.log"
         let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/" + logName)
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let log = try? FileHandle(forWritingTo: logURL)
@@ -721,12 +757,13 @@ final class Session {
         guard let v = first else { throw NSError(domain: "Paired", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't start mirroring.\nUnplug and replug your phone."]) }
         if audioSource != nil {
             guard v.read(64) != nil, let codec = v.read(4)?.u32(0) else { throw NSError(domain: "Paired", code: 3) }
-            guard codec == 0x0072_6177 else {
+            let aac = codec == 0x0061_6163
+            guard codec == 0x0072_6177 || aac else {
                 throw NSError(domain: "Paired", code: 5, userInfo: [NSLocalizedDescriptionKey: "Your phone doesn't allow call audio to be captured."])
             }
             audioConn = v
             audio = Audio()
-            Thread { [weak self] in self?.audioLoop(v); self?.end() }.start()
+            Thread { [weak self] in self?.audioLoop(v, aac: aac); self?.end() }.start()
             return
         }
         if controlOnly {
@@ -749,8 +786,10 @@ final class Session {
         // waiting for audio hold up the picture.
         if let a = audioConn {
             Thread { [weak self] in
-                guard let ac = a.read(4)?.u32(0), ac == 0x0072_6177 || ac == 0x0061_6163 else {   // "raw" / "aac"
-                    clog("phone sound not available (needs Android 11 or later)"); return
+                guard let ac = a.read(4)?.u32(0) else { return }   // connection closed: the session is ending
+                guard ac == 0x0072_6177 || ac == 0x0061_6163 else {   // "raw" / "aac"
+                    self?.startSoundWhenUnlocked()
+                    return
                 }
                 // Create the player on the main thread, and only if the session hasn't been stopped meanwhile.
                 let player: Audio? = DispatchQueue.main.sync {
@@ -761,6 +800,37 @@ final class Session {
                 self?.audioLoop(a, aac: ac == 0x0061_6163, into: player)
             }.start()
         }
+    }
+
+    // Android 11 only lets sound be captured while the phone is unlocked, and mirroring often starts on the lock
+    // screen. Wait for the unlock, then start sound on its own.
+    private func startSoundWhenUnlocked() {
+        guard Session.adb(["-s", serial, "shell", "getprop", "ro.build.version.sdk"]) == "30" else {
+            clog("phone sound not available (needs Android 11 or later)"); return
+        }
+        clog("phone sound off: Android 11 shares it only while unlocked; waiting for the unlock")
+        var attempts = 0, unreadable = 0
+        var wait: UInt32 = 2
+        while !stopped && attempts < 3 && unreadable < 5 {
+            sleep(wait)
+            wait = min(wait + 1, 10)   // check less often the longer the phone stays locked
+            let policy = Session.adb(["-s", serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
+            let locked = PhoneOutput.lockScreenShowing(policy)
+            unreadable = locked == nil ? unreadable + 1 : 0
+            guard !stopped, locked == false else { continue }
+            attempts += 1
+            wait = 2
+            let sound = Session(serial: serial, wireless: wireless, audioSource: "output")
+            do { try sound.start() } catch { sound.stop(); continue }
+            DispatchQueue.main.async {
+                if self.stopped { sound.stop(); return }
+                sound.onEnd = { [weak self] in self?.lateSound = nil; clog("phone sound ended") }
+                self.lateSound = sound
+                clog("phone sound: on")
+            }
+            return
+        }
+        if !stopped { clog("phone sound: gave up (couldn't read the lock screen, or the phone refused)") }
     }
 
     private func videoLoop(_ c: Conn) {
@@ -829,6 +899,7 @@ final class Session {
     private(set) var stopped = false
     func stop() {
         stopped = true
+        lateSound?.stop(); lateSound = nil
         relayProcess?.terminate()   // the phone side exits by itself once the server's connections close
         videoConn?.shut(); audioConn?.shut(); controlConn?.shut()
         videoConn = nil; audioConn = nil; controlConn = nil
@@ -940,7 +1011,9 @@ final class Session {
 
 final class ScreenView: NSView {
     var session: Session?
+    var onSwipeUpWhileLocked: (() -> Void)?   // swiping up on the phone's lock screen: unlock with Touch ID
     private var down = false
+    private var downAt = CGPoint.zero
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -986,9 +1059,15 @@ final class ScreenView: NSView {
         return CGPoint(x: x, y: y)
     }
 
-    override func mouseDown(with e: NSEvent) { down = true; session?.touch(0, at: phonePoint(e)) }
+    override func mouseDown(with e: NSEvent) { down = true; downAt = phonePoint(e); session?.touch(0, at: downAt) }
     override func mouseDragged(with e: NSEvent) { if down { session?.touch(2, at: phonePoint(e)) } }
-    override func mouseUp(with e: NSEvent) { if down { down = false; session?.touch(1, at: phonePoint(e)) } }
+    override func mouseUp(with e: NSEvent) {
+        guard down else { return }
+        down = false
+        let p = phonePoint(e)
+        session?.touch(1, at: p)
+        if session?.phoneLocked == true, downAt.y - p.y > (session?.size.height ?? 0) * 0.12 { onSwipeUpWhileLocked?() }
+    }
     override func rightMouseDown(with e: NSEvent) { session?.key(4) }   // back
 
     // Trackpad: two-finger scroll is sent as a real finger swipe, so content follows your
@@ -1001,8 +1080,18 @@ final class ScreenView: NSView {
 
     private var scale: CGFloat { (session?.size.height ?? bounds.height) / max(bounds.height, 1) }
 
+    private var lockedSwipe: CGFloat = 0
     override func scrollWheel(with e: NSEvent) {
         guard let s = session else { return }
+        // Two-finger swipe up on the locked phone (trackpad): unlock with Touch ID, once per swipe.
+        if s.phoneLocked == true, e.hasPreciseScrollingDeltas {
+            if e.phase == .began { lockedSwipe = 0 }
+            if lockedSwipe >= 0 {
+                lockedSwipe -= abs(e.scrollingDeltaY)   // any clear vertical swipe; the lock screen has nothing to scroll
+                if lockedSwipe < -60 { lockedSwipe = 1; onSwipeUpWhileLocked?() }
+            }
+            return
+        }
         if !e.hasPreciseScrollingDeltas {
             // Android: positive vscroll = content moves down; positive hscroll = content moves left
             s.scroll(at: phonePoint(e), dx: -e.scrollingDeltaX, dy: e.scrollingDeltaY)
@@ -1124,6 +1213,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var splash: NSWindow!
     var mirror: MirrorWindow?
     var screen: ScreenView?
+    var blockedWatch: AnyCancellable?
     var session: Session?
     var signals: [DispatchSourceSignal] = []
     let started = Date()
@@ -1136,6 +1226,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var watcherSerial: String?
     var inUseWait = false
     var keepAwake: DispatchSourceTimer?
+    var unlockWatch: DispatchSourceTimer?
     var lastClipCount = NSPasteboard.general.changeCount
     var lastPhoneClip = ""
 
@@ -1157,6 +1248,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.submenu = sub; menu.addItem(item)
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
         phoneMenu.addItem(withTitle: "Phone (Contacts & Keypad)…", action: #selector(goDialer), keyEquivalent: "k").target = self
+        phoneMenu.addItem(withTitle: "Unlock Phone", action: #selector(goUnlock), keyEquivalent: "u").target = self
+        phoneMenu.addItem(withTitle: "Lock Phone", action: #selector(goLock), keyEquivalent: "l").target = self
+        // Also here: on a crowded or notched menu bar the Paired icon can be hidden.
+        phoneMenu.addItem(withTitle: "Set Up Touch ID Unlock…", action: #selector(goUnlockSetUp), keyEquivalent: "").target = self
+        phoneMenu.addItem(withTitle: "Forget Saved Phone PIN", action: #selector(goUnlockForget), keyEquivalent: "").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
                                   ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
@@ -1190,6 +1286,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         companion.app = self
         companion.start()
+        hotKeys.register(kVK_ANSI_U, 1) { [weak self] in self?.companion.unlockPhone() }   // ⌥⌘U anywhere
+        hotKeys.register(kVK_ANSI_L, 2) { [weak self] in self?.companion.lockPhone() }     // ⌥⌘L anywhere
+        hotKeys.register(kVK_ANSI_P, 3) { [weak self] in self?.openMirror() }              // ⌥⌘P anywhere
+        hotKeys.start()
         startClipboardSync()
         if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
             // First run: welcome and setup first, then the phone.
@@ -1267,6 +1367,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func closeWindowAction() { closeMirror() }
     @objc func goDialer() { companion.openDialer() }
+    @objc func goUnlock() { companion.unlockPhone() }
+    @objc func goLock() { companion.lockPhone() }
+    @objc func goUnlockSetUp() { companion.setUpUnlock() }
+    @objc func goUnlockForget() { companion.forgetUnlock() }
     @objc func goHome() { session?.key(3) }
     @objc func goRecents() { session?.key(187) }
     @objc func goApps() { session?.allApps() }
@@ -1410,7 +1514,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.addSubview(drag)
         root.addSubview(sv)
         root.addSubview(bar)
-        for v in [drag, sv, bar] { v.translatesAutoresizingMaskIntoConstraints = false }
+        let banner = NSHostingView(rootView: ControlBanner { [weak self] in self?.companion.showControlHelp() })
+        root.addSubview(banner)
+        blockedWatch = model.$controlBlocked.sink { banner.isHidden = !$0 }
+        for v in [drag, sv, bar, banner] { v.translatesAutoresizingMaskIntoConstraints = false }
         NSLayoutConstraint.activate([
             drag.topAnchor.constraint(equalTo: root.topAnchor),
             drag.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -1423,9 +1530,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             bar.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
             bar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.86),
+            banner.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            banner.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -28),
         ])
         root.onHover = { [weak self] on in self?.model.toolbar = on }
         sv.onDrop = { [weak self] urls in self?.companion.send(urls) }
+        sv.onSwipeUpWhileLocked = { [weak self] in self?.companion.unlockPhone() }
         w.contentView = root
         mirror = w
         screen = sv
@@ -1445,6 +1555,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.invalidateShadow()
     }
 
+    let hotKeys = HotKeys()
+    var openedOnConnect = false
+
     func reveal() {
         guard wantMirror, let s = session else { return }
         pictureRetries = 0
@@ -1452,7 +1565,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let w = mirror, let sv = screen else { return }
         sv.attach(s)
         fit(s.size)
-        s.displayPower(false)   // phone screen stays dark while you use it here
+        // The phone's screen stays dark while you use it here (Xiaomi: once it's unlocked, see startScreenWatch).
+        s.displayPower(s.screenOnWhileLocked)
         w.alphaValue = 0
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(sv)
@@ -1468,6 +1582,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let p = pendingApp { pendingApp = nil; s.startApp(p) }
         startUseWatcher(s.serial)
+        startScreenWatch(s)   // every phone: the window needs to know when it's locked (swipe up to unlock)
+        // Opened because the phone just connected: unlock it with Touch ID right away, like iPhone Mirroring.
+        if openedOnConnect {
+            openedOnConnect = false
+            if companion.unlockOnOpen && companion.unlockSaved { companion.unlockPhone() }
+        }
+    }
+
+    // Xiaomi phones: the home screen only reveals its icons if the phone's screen is on at the moment of unlocking.
+    // Otherwise the mirror shows just the wallpaper, though taps still open the hidden apps. So keep the screen lit
+    // while the phone is locked, and darken it once it has stayed unlocked long enough to finish drawing.
+    func startScreenWatch(_ s: Session) {
+        var screen = LockedScreenPower()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "screenwatch"))
+        t.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(100))
+        t.setEventHandler { [weak self] in
+            let policy = Session.adb(["-s", s.serial, "shell", "dumpsys window policy | grep -E '^ *showing='"], timeout: 8)
+            let locked = PhoneOutput.lockScreenShowing(policy)
+            DispatchQueue.main.async { s.phoneLocked = locked }
+            guard s.screenOnWhileLocked else { return }   // Xiaomi only: keep its screen lit while locked
+            guard let on = screen.update(locked: locked) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.session === s else { return }
+                clog(on ? "phone locked: leaving its screen on until it is unlocked" : "phone unlocked: darkening its screen")
+                s.displayPower(on)
+            }
+        }
+        t.resume()
+        unlockWatch = t
     }
 
     // MARK: one place at a time, like iPhone Mirroring
@@ -1530,6 +1673,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func stopUseWatcher() {
         keepAwake?.cancel(); keepAwake = nil
+        unlockWatch?.cancel(); unlockWatch = nil
         guard let p = useWatcher else { return }
         useWatcher = nil
         if p.isRunning { p.terminate() }

@@ -2,6 +2,7 @@
 // mirror window is closed: phone notifications and calls on the Mac, battery, photos,
 // sending files, Find My, open at login. Everything goes over adb (USB or Tailscale).
 import AppKit
+import LocalAuthentication
 import SwiftUI
 import UserNotifications
 import IOBluetooth
@@ -35,13 +36,20 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private let callQueue = DispatchQueue(label: "calls")
     private var tickCount = 0
     private var seen = Set<String>()
-    private var delivered: [String: [String]] = [:]   // phone notification key -> Mac notification ids
+    private var delivered: [String: [String]] = [:]
+    private var notifierPkg: [String: String] = [:]   // Mac notification id -> phone app, for ones its notifier posted   // phone notification key -> Mac notification ids
     private var seeded = false
-    private var callState = 0
+    private(set) var callState = 0   // 0 idle, 1 ringing, 2 in a call
+    private var callConnected = true
+    private var inputChecked: String?   // phone known to accept taps and keys from this Mac
+    private var toldInputBlocked = false
     private var battery = ""
     private var batteryLevel: Int?
     private var charging = false
-    private var serial: String?
+    private(set) var serial: String?
+    var unlocking = false
+    var unlockCancelled = false
+    var unlockPrompt: LAContext?   // the Touch ID prompt of the unlock in progress, so locking can close it
     var link: Session?                 // background control link: clipboard + opening apps, no video
     private var linkStarting = false
     private let callAudioQueue = DispatchQueue(label: "callaudio", qos: .userInteractive)
@@ -90,6 +98,14 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             self?.post(id: id, title: title, subtitle: "", body: body, category: "update", package: nil, sound: false)
         }
         updater.start()
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.queue.async { self?.revealHiddenNotifications() }   // same queue as the notification bookkeeping
+        }
+        // A notification posted by an app's notifier was clicked: open that app on the phone.
+        DistributedNotificationCenter.default().addObserver(forName: .init("io.github.mr-robot6967.paired.openApp"),
+                                                            object: nil, queue: .main) { [weak self] n in
+            if let pkg = n.object as? String { self?.app?.openMirror(app: pkg) }
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.imagePosition = .imageLeading
         statusItem.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -105,6 +121,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "call", actions: [answer, decline], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "app", actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "control", actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "update", actions: [UNNotificationAction(identifier: "install", title: "Update Now", options: [])],
                                    intentIdentifiers: [], options: []),
         ])
@@ -202,6 +219,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         serial = findPhone()
         if serial != before {
             clog("phone: \(serial ?? "not connected")")
+            inputChecked = nil   // check again: the switch can be turned off, and this may be another phone
+            DispatchQueue.main.async { self.app?.model.controlBlocked = false }
             if let s = serial {   // learn the phone's name (used for Bluetooth matching and the menu)
                 let n = adb(["-s", s, "shell", "settings", "get", "global", "device_name"])
                 if !n.isEmpty && n != "null" {
@@ -209,11 +228,13 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 }
             }
             DispatchQueue.main.async { self.updateStatusIcon() }
+            if before == nil, let s = serial { maybeOpenOnConnect(s) }
         }
         guard let s = serial else {
             DispatchQueue.main.async { self.battery = ""; self.batteryLevel = nil; self.updateStatusIcon() }
             return
         }
+        if s != inputChecked && (s != before || tickCount % 5 == 0) { checkControl(s) }
         let modes = adb(["-s", s, "shell", "settings get global mode_ringer; settings get global zen_mode"]).split(separator: "\n")
         if modes.count == 2 {
             let r = Int(modes[0].trimmingCharacters(in: .whitespaces)) ?? 2, z = Int(modes[1].trimmingCharacters(in: .whitespaces)) ?? 0
@@ -247,6 +268,39 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             _ = symbol
             self.updateStatusIcon()
         }
+    }
+
+    // MARK: can this Mac control the phone?
+
+    // Without this the mirror shows the phone but ignores every click and key, and answering or declining calls
+    // from the Mac does nothing, so say what to switch on. Checked again until it works.
+    private func checkControl(_ s: String) {
+        guard let blocked = PhoneOutput.inputBlocked(adb(["-s", s, "shell", "input keyevent 0 2>&1; echo done"])) else { return }
+        inputChecked = blocked ? nil : s
+        DispatchQueue.main.async {
+            guard let model = self.app?.model, model.controlBlocked != blocked else { return }
+            model.controlBlocked = blocked
+            clog(blocked ? "phone blocks input from this Mac" : "phone accepts input from this Mac")
+            guard blocked, !self.toldInputBlocked else { return }
+            self.toldInputBlocked = true
+            self.post(id: "control", title: "Your phone is blocking control", subtitle: "",
+                      body: "Clicks and typing won't work yet. Click to see what to switch on.", category: "control", package: nil, sound: false)
+        }
+    }
+
+    @objc func showControlHelp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Allow control from this Mac"
+        a.informativeText = """
+        Your phone shows its screen but refuses taps and keys from a computer. On the phone, open Developer options and switch on:
+
+        • Xiaomi, Redmi, POCO: "USB debugging (Security settings)". It may ask you to sign in to a Mi account.
+        • OPPO, realme, OnePlus: "Disable permission monitoring".
+
+        Then close and reopen the phone window. If it still ignores clicks, restart the phone and plug it in once.
+        """
+        a.runModal()
     }
 
     // MARK: calls
@@ -304,10 +358,20 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     private func checkCall(_ s: String) {
-        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -m2 -E 'mCallState|mCallIncomingNumber'"])
-        let state = Int(out.split(separator: "\n").first { $0.contains("mCallState") }?.split(separator: "=").last ?? "0") ?? 0
+        let out = adb(["-s", s, "shell", "dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber=|mPreciseCallState='"])
+        let (state, incoming) = PhoneOutput.call(out)
         let previous = callState
         callState = state
+        // An outgoing call is "in a call" from the moment you dial; show "Calling…" until it's answered.
+        let connected = state == 2 ? (PhoneOutput.callConnected(out) ?? true) : true
+        let wasConnected = callConnected
+        callConnected = connected
+        if state == 2, previous == 2, connected != wasConnected {
+            let name = callName
+            DispatchQueue.main.async { if connected { self.callPanel.inCall(name: name) } }
+            if connected { clog("call answered") }
+            return
+        }
         guard state != previous else { return }
         clog("call state \(previous) -> \(state)")
         let blocked = zen == 2 || zen == 3
@@ -316,8 +380,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if state == 2 { checkCallAudioHeard(s) }
 
         if state == 1 {   // ringing
-            let number = out.split(separator: "\n").first { $0.contains("mCallIncomingNumber") }?
-                .split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+            let number = incoming
             let contact = contactInfo(s, number)
             let who = contact.name ?? (number.isEmpty ? "Unknown Caller" : Companion.formatNumber(number))
             callName = who
@@ -342,9 +405,12 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 callName = contact.name ?? (number.isEmpty ? "Phone Call" : Companion.formatNumber(number))
                 callDetail = Companion.callDetail(number: number, kind: contact.kind, known: contact.name != nil)
             }
-            let name = callName
+            let name = callName, detail = callDetail
+            let phone = DispatchQueue.main.sync { app?.model.name ?? "" }
             DispatchQueue.main.async {
-                if !blocked { self.callPanel.inCall(name: name) }
+                guard !blocked else { return }
+                if connected { self.callPanel.inCall(name: name) }
+                else { self.callPanel.calling(name: name, detail: detail, device: phone) }   // ringing at the other end
             }
         } else {   // call over
             let missed = previous == 1 && !declinedHere   // declining on the Mac isn't a missed call
@@ -356,7 +422,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 self.stopCallAudio()
             }
             if missed && !blocked {
-                post(id: UUID().uuidString, title: "Missed call", subtitle: name, body: "", category: "app", package: nil, sound: false)
+                // From the phone's own Phone app (its icon and name), like the other notifications.
+                let dialer = adb(["-s", s, "shell", "cmd role get-role-holders android.app.role.DIALER"])
+                    .split(separator: "\n").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+                if !dialer.isEmpty, dialer.range(of: "^[A-Za-z0-9_.]+$", options: .regularExpression) != nil {
+                    AppIcons.fetch([dialer], serial: s)
+                    showNotification(id: UUID().uuidString, pkg: dialer, name: "Phone", title: name, body: "Missed call", sound: false)
+                } else {
+                    post(id: UUID().uuidString, title: "Missed call", subtitle: name, body: "", category: "app", package: nil, sound: false)
+                }
             }
         }
     }
@@ -440,7 +514,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                                              "com.google.android.dialer", "com.android.server.telecom", "com.oplus.battery",
                                              "com.samsung.android.dialer", "com.samsung.android.incallui", "com.android.incallui",
                                              "com.android.dialer", "com.oplus.incallui", "com.coloros.incallui", "com.miui.voip",
-                                             "com.coloros.phonemanager"]
+                                             "com.coloros.phonemanager", "com.xiaomi.mi_connect_service"]
     private static let names: [String: String] = [
         "com.whatsapp": "WhatsApp", "com.instagram.android": "Instagram", "com.snapchat.android": "Snapchat",
         "com.google.android.gm": "Gmail", "com.google.android.apps.messaging": "Messages", "com.discord": "Discord",
@@ -450,14 +524,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         "com.spotify.music": "Spotify", "com.reddit.frontpage": "Reddit", "com.android.chrome": "Chrome",
         "com.google.android.youtube": "YouTube", "com.ubercab": "Uber", "com.rapido.passenger": "Rapido",
         "in.amazon.mShop.android.shopping": "Amazon", "com.github.android": "GitHub", "com.openai.chatgpt": "ChatGPT",
-        "com.android.shell": "Android", "com.google.android.apps.photos": "Google Photos",
+        "com.android.shell": "Android", "com.android.vending": "Play Store", "com.miui.securitycenter": "Security",
+        "com.google.android.apps.photos": "Google Photos",
         "com.google.android.calendar": "Calendar", "com.google.android.apps.maps": "Maps",
         "com.google.android.apps.tachyon": "Google Meet", "com.google.android.apps.bard": "Gemini",
         "com.hdfcbank.payzapp": "PayZapp", "com.sbi.lotusintouch": "YONO SBI", "com.jio.myjio": "MyJio",
     ]
 
     static func appName(_ pkg: String) -> String {
-        names[pkg] ?? (pkg.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? pkg)
+        AppIcons.name(pkg) ?? names[pkg] ?? (pkg.split(separator: ".").last.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? pkg)
     }
 
     private func checkNotifications(_ s: String) {
@@ -474,7 +549,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             }
             guard let pkg = after("pkg=", in: head), let key = after("key=", in: head) else { continue }
             if Companion.skip.contains(pkg) { continue }
-            if head.contains("ONGOING_EVENT") || head.contains("FOREGROUND_SERVICE") || head.contains("GROUP_SUMMARY") { continue }
+            if PhoneOutput.isBackgroundNotification(head) { continue }
             let intercepted = lines.contains { $0.trimmingCharacters(in: .whitespaces) == "mIntercept=true" }
             func extra(_ name: String) -> String? {
                 for l in lines.prefix(80) {
@@ -501,20 +576,59 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             let ids = gone.flatMap { delivered[$0] ?? [] }
             gone.forEach { delivered[$0] = nil }
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+            var byApp: [String: [String]] = [:]
+            for id in ids { if let pkg = notifierPkg.removeValue(forKey: id) { byApp[pkg, default: []].append(id) } }
+            for (pkg, list) in byApp { Notifiers.remove(list, pkg: pkg) }
             clog("cleared \(ids.count) on the Mac (gone from the phone)")
         }
         if !seeded { seeded = true; clog("seeded with \(seen.count) existing notifications"); return }
         if !fresh.isEmpty { clog("new phone notifications: \(fresh.count) (mode \(modeText))") }
         if ringer == 0 || zen == 2 || zen == 3 { return }   // silent: calls only   // don't replay everything already on the phone
+        AppIcons.fetch(fresh.prefix(5).map(\.pkg), serial: s)   // first time an app notifies: get its icon
+        // Like an iPhone's "Show Previews: When Unlocked": while this Mac is locked, show just the app and
+        // "Notification"; the sender and message fill in when you unlock it.
+        let macLocked = Companion.macLocked()
         for n in fresh.prefix(5) {
             delivered[n.phoneKey, default: []].append(n.key)
-            post(id: n.key, title: Companion.appName(n.pkg), subtitle: n.title,
-                 body: previews ? n.text : "New notification", category: "app", package: n.pkg, sound: ringer == 2 && zen == 0)
+            let name = Companion.appName(n.pkg), sound = ringer == 2 && zen == 0
+            let full = (title: n.title, body: previews ? n.text : "New notification")
+            let shown = macLocked ? (title: "", body: "Notification") : full
+            if macLocked { hiddenUntilUnlock[n.key] = (n.pkg, name, full.title, full.body) }
+            showNotification(id: n.key, pkg: n.pkg, name: name, title: shown.title, body: shown.body, sound: sound)
         }
         if seen.count > 2000 { seen.removeAll(); seeded = false }
     }
 
-    private func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
+    // A phone notification on the Mac: through the app's own notifier (its logo and name), else as Paired.
+    private func showNotification(id: String, pkg: String, name: String, title: String, body: String, sound: Bool) {
+        if let app = Notifiers.bundle(pkg, name: name) {
+            notifierPkg[id] = pkg   // on `queue`, like the rest of the notification bookkeeping
+            Notifiers.post(app, id: id, title: title, body: body, sound: sound)
+            clog("posted '\(name)' as the app")
+        } else {
+            post(id: id, title: name, subtitle: title, body: body, category: "app", package: pkg, sound: sound)
+        }
+    }
+
+    // Notifications that arrived while the Mac was locked, with their real text (memory only, never written down).
+    private var hiddenUntilUnlock: [String: (pkg: String, name: String, title: String, body: String)] = [:]
+
+    static func macLocked() -> Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    // The Mac was unlocked: fill in the ones posted while it was locked (same id, so they're replaced in place, silently).
+    private func revealHiddenNotifications() {
+        let pending = hiddenUntilUnlock
+        hiddenUntilUnlock = [:]
+        let stillThere = Set(delivered.values.joined())
+        for (id, n) in pending where stillThere.contains(id) {
+            showNotification(id: id, pkg: n.pkg, name: n.name, title: n.title, body: n.body, sound: false)
+        }
+        if !pending.isEmpty { clog("Mac unlocked: showing \(pending.count) notification preview(s)") }
+    }
+
+    func post(id: String, title: String, subtitle: String, body: String, category: String, package: String?, sound: Bool = true) {
         let c = UNMutableNotificationContent()
         c.title = title
         c.subtitle = subtitle
@@ -524,6 +638,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if let package {
             c.userInfo = ["package": package]
             c.threadIdentifier = package          // stack by app, like an iPhone
+            if let icon = AppIcons.attachment(package) { c.attachments = [icon] }   // the app's own icon as the picture
         }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil)) { err in
             clog("posted '\(title)': \(err?.localizedDescription ?? "ok")")
@@ -544,7 +659,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             case "decline": self.decline()
             case "install": self.updater.install()
             default:
-                if response.notification.request.content.categoryIdentifier == "update" { self.updater.install() }
+                if response.notification.request.content.categoryIdentifier == "control" { self.showControlHelp() }
+                else if response.notification.request.content.categoryIdentifier == "update" { self.updater.install() }
                 else if response.notification.request.content.categoryIdentifier == "call" { self.app?.openMirror() }
                 else { self.app?.openMirror(app: pkg) }
             }
@@ -608,6 +724,39 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
+
+    // MARK: open when the phone connects (like iPhone Mirroring)
+    var openOnConnect: Bool {
+        get { UserDefaults.standard.object(forKey: "openOnConnect") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "openOnConnect") }
+    }
+    var unlockOnOpen: Bool {
+        get { UserDefaults.standard.object(forKey: "unlockOnOpen") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "unlockOnOpen") }
+    }
+    @objc func toggleOpenOnConnect() { openOnConnect.toggle() }
+    @objc func toggleUnlockOnOpen() { unlockOnOpen.toggle() }
+
+    // The phone just connected: open its window, once per connection, only if you're at the Mac and not using
+    // the phone itself (like iPhone Mirroring, which needs the iPhone locked).
+    private func maybeOpenOnConnect(_ s: String) {
+        guard openOnConnect, nearby else { return }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        guard idle < 120 else { clog("phone connected: not opening (you're away from the Mac)"); return }
+        let screenLocked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+        guard !screenLocked else { return }
+        let state = adb(["-s", s, "shell", "dumpsys window policy | grep -E '^ *showing='; dumpsys power | grep -m1 mWakefulness="])
+        let phoneLocked = PhoneOutput.lockScreenShowing(state) ?? true
+        let phoneAwake = state.contains("mWakefulness=Awake")
+        guard phoneLocked || !phoneAwake else { clog("phone connected: not opening (you're using it)"); return }
+        DispatchQueue.main.async {
+            guard let app = self.app, app.mirror?.isVisible != true else { return }
+            clog("phone connected: opening its window")
+            app.openedOnConnect = true
+            app.openMirror()
+        }
+    }
+    @objc func toggleNotifiers() { Notifiers.enabled.toggle() }
     @objc func installUpdate() { updater.install() }
     @objc func checkUpdates() { updater.check(userInitiated: true) }
     @objc func toggleAutoUpdate() { updater.automatic.toggle() }
@@ -617,6 +766,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     @objc func toggleSoundBoost() {
         Audio.boostOn.toggle()
         app?.session?.audio?.setBoost(Audio.boostOn)
+        app?.session?.lateSound?.audio?.setBoost(Audio.boostOn)
         callAudio?.audio?.setBoost(Audio.boostOn)
         updateStatusIcon()
     }
@@ -662,14 +812,18 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     // down to its minimum so you hear the call from the Mac; otherwise say so.
     private func checkCallAudioHeard(_ s: String) {
         queue.asyncAfter(deadline: .now() + 4) {
-            guard self.callState == 2 else { return }
+            // Already said this phone can't share call audio: don't repeat it every call.
+            let phoneID = UserDefaults.standard.string(forKey: "phoneSerial") ?? s
+            guard self.callState == 2, !self.callAudioUnsupported.contains(phoneID), self.callAudio != nil else { return }
             let heard = DispatchQueue.main.sync { self.callAudio?.audio?.heard ?? false }
             clog("call audio on Mac: \(heard ? "caller audible" : "silent")")
             if heard {
                 let v = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --get")])
                 if let r = v.range(of: "volume is ") { self.savedCallVolume = String(v[r.upperBound...].prefix { $0.isNumber }) }
                 _ = self.adb(["-s", s, "shell", Companion.volumeCmd("--stream 0 --set 1")])
-            } else if self.callAudioOn {
+            } else if self.callAudioOn, !UserDefaults.standard.bool(forKey: "toldCallSilent-" + phoneID) {
+                // Once per phone. Keep trying on later calls, since the caller may just have been quiet.
+                UserDefaults.standard.set(true, forKey: "toldCallSilent-" + phoneID)
                 self.post(id: "callaudio", title: "Call audio stays on the phone", subtitle: "",
                           body: "Your phone only gives Paired silence for calls, so listen on the phone or your earbuds.",
                           category: "app", package: nil, sound: false)
@@ -874,7 +1028,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         guard let s = serial else { return }
         dialer.model.loading = true
         queue.async {
-            let out = self.adb(["-s", s, "shell", "content query --uri content://com.android.contacts/data/phones --projection display_name:data1"])
+            let out = self.adb(["-s", s, "shell", "content query --uri content://com.android.contacts/data/phones --projection display_name:data1 2>&1"])
+            let denied = PhoneOutput.accessDenied(out)
             var seen = Set<String>(), list: [Contact] = []
             for line in out.split(separator: "\n") {
                 guard let n = line.range(of: "display_name="), let d = line.range(of: ", data1=") else { continue }
@@ -884,7 +1039,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                 if !number.isEmpty, seen.insert(key).inserted { list.append(Contact(name: name, number: number)) }
             }
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            DispatchQueue.main.async { self.dialer.model.contacts = list; self.dialer.model.loading = false }
+            DispatchQueue.main.async { self.dialer.model.contacts = list; self.dialer.model.denied = denied; self.dialer.model.loading = false }
         }
     }
 
@@ -1201,7 +1356,16 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
 
         menu.addItem(.separator())
+        if ready && app?.model.controlBlocked == true {
+            menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
+        }
         menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
+        let unlockItem = item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u")
+        unlockItem.keyEquivalentModifierMask = [.command, .option]   // ⌥⌘U works from any app
+        menu.addItem(unlockItem)
+        let lockItem = item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready, key: "l")
+        lockItem.keyEquivalentModifierMask = [.command, .option]     // ⌥⌘L works from any app
+        menu.addItem(lockItem)
         menu.addItem(.separator())
         menu.addItem(section("Phone"))
         menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))
@@ -1231,8 +1395,14 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         settings.addItem(toggle("Play Call Audio on Mac", #selector(toggleCallAudio), callAudioOn))
         settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
         settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
+        settings.addItem(toggle("Show Notifications as the Phone App", #selector(toggleNotifiers), Notifiers.enabled))
         settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
         settings.addItem(.separator())
+        settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
+        if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
+        settings.addItem(.separator())
+        settings.addItem(toggle("Open When Phone Connects", #selector(toggleOpenOnConnect), openOnConnect))
+        settings.addItem(toggle("Unlock with Touch ID When It Opens", #selector(toggleUnlockOnOpen), unlockOnOpen))
         settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
         settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))
         let si = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
