@@ -54,6 +54,21 @@ public final class PairedIcon {
         Method getInfo = pm.getClass().getMethod("getApplicationInfo", String.class, int.class);
         Method getLabel = pm.getClass().getMethod("getApplicationLabel", appInfo);
 
+        // "thumbs" then base64-encoded file paths: a small JPEG thumbnail of each photo or video (for Paired's
+        // Recents shelf), "path-b64 jpeg-b64" per line, or "path-b64 -" when there's none.
+        if (args.length > 1 && args[1].equals("thumbs")) {
+            for (int i = 2; i < args.length; i++) {
+                String b64 = args[i];
+                String path;
+                try { path = new String(Base64.getDecoder().decode(b64), "UTF-8"); } catch (Throwable t) { continue; }
+                String out = "-";
+                try { out = thumb(path, size, bitmap, format); } catch (Throwable t) { }
+                System.out.println(b64 + " " + out);
+            }
+            System.out.flush();
+            System.exit(0);
+        }
+
         // "wallpaper" instead of package names: the phone's wallpaper (lock screen's if it has its own), for
         // Paired's "Connecting to…" window. Reading it is allowed for adb's shell user (READ_WALLPAPER_INTERNAL).
         if (args.length > 1 && args[1].equals("wallpaper")) {
@@ -132,5 +147,36 @@ public final class PairedIcon {
             System.err.println("wallpaper: " + c);
             return "-";
         }
+    }
+
+    private static String thumb(String path, int size, Class<?> bitmap, Class<?> format) throws Exception {
+        Object bmp = null;
+        String lower = path.toLowerCase();
+        if (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".3gp") || lower.endsWith(".mkv") || lower.endsWith(".webm")) {
+            Class<?> tu = Class.forName("android.media.ThumbnailUtils");
+            Class<?> sizeClass = Class.forName("android.util.Size");
+            Object sz = sizeClass.getConstructor(int.class, int.class).newInstance(size, size);
+            bmp = tu.getMethod("createVideoThumbnail", java.io.File.class, sizeClass, Class.forName("android.os.CancellationSignal"))
+                    .invoke(null, new java.io.File(path), sz, null);
+        } else {
+            Class<?> factory = Class.forName("android.graphics.BitmapFactory");
+            Class<?> opts = Class.forName("android.graphics.BitmapFactory$Options");
+            Object o = opts.newInstance();
+            opts.getField("inJustDecodeBounds").setBoolean(o, true);
+            factory.getMethod("decodeFile", String.class, opts).invoke(null, path, o);
+            int w = opts.getField("outWidth").getInt(o), h = opts.getField("outHeight").getInt(o);
+            if (w <= 0 || h <= 0) return "-";
+            int sample = 1;
+            while (Math.min(w, h) / (sample * 2) >= size) sample *= 2;
+            opts.getField("inJustDecodeBounds").setBoolean(o, false);
+            opts.getField("inSampleSize").setInt(o, sample);
+            bmp = factory.getMethod("decodeFile", String.class, opts).invoke(null, path, o);
+        }
+        if (bmp == null) return "-";
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Object jpeg = null;
+        for (Object c : format.getEnumConstants()) if (c.toString().equals("JPEG")) jpeg = c;
+        bitmap.getMethod("compress", format, int.class, OutputStream.class).invoke(bmp, jpeg, 80, out);
+        return Base64.getEncoder().encodeToString(out.toByteArray());
     }
 }

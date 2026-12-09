@@ -161,5 +161,21 @@ check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 1_065_000, chron
 check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 10_000_000 - 3_725_000, chronometer: true, countDown: false, progress: 0, progressMax: 0).status(now: Date(timeIntervalSince1970: 10_000)) == "1:02:05", "stopwatch shows 1:02:05")
 check(LiveActivity(key: "", pkg: "", title: "", text: "", when: 0, chronometer: false, countDown: false, progress: 3, progressMax: 4).status() == "75%", "progress shows 75%")
 
+let alarmDump = """
+    ELAPSED_WAKEUP #30: Alarm{7d8b878 type 2 origWhen 191400913 whenElapsed 191400913 com.coloros.alarmclock} uid 10195 whenElapsed 191400913
+      tag=*walarm*:oplus.intent.action.TIMER.ALERT
+      type=ELAPSED_WAKEUP origWhen=+9m57s811ms window=0 exactAllowReason=policy_permission
+    RTC_WAKEUP #119: Alarm{f43ecfb type 0 origWhen 1796906490335 whenElapsed 261572811 com.oplus.nas} uid 1000 whenElapsed 261572811
+      tag=*walarm*:android.intent.action.ALARM_MT_CALL_COUNT_TIMER
+      type=RTC_WAKEUP origWhen=2026-12-10 18:11:30.335 window=0
+    ELAPSED_WAKEUP #31: Alarm{aa type 2 origWhen 1 whenElapsed 1 com.google.android.deskclock} uid 10100 whenElapsed 1
+      tag=*walarm*:com.android.deskclock.action.TIMER_EXPIRED
+      type=ELAPSED_WAKEUP origWhen=+1h2m3s window=0
+"""
+let timers = PhoneOutput.clockTimers(alarmDump)
+check(timers.count == 2, "two clock timers, not the system's call timer")
+check(timers.first?.pkg == "com.coloros.alarmclock" && abs((timers.first?.seconds ?? 0) - 597.811) < 0.01, "ColorOS timer: 9m57.8s left")
+check(timers.last.map { $0.seconds == 3723 } == true, "Google Clock timer: 1h2m3s left")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

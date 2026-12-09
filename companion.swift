@@ -582,7 +582,14 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         var fresh: [(key: String, phoneKey: String, pkg: String, title: String, text: String)] = []
         var live = Set<String>()
         var liveNow: [LiveActivity] = []
+        var clockRunning: String?      // a clock app's "running" notice: it may have a timer going
         defer {   // Live Activities in the menu bar, whatever else happens below
+            if let clock = clockRunning, !liveNow.contains(where: { $0.pkg == clock }),
+               let t = PhoneOutput.clockTimers(adb(["-s", s, "shell", "dumpsys alarm | grep -B1 -A1 'tag=.*TIMER'"])).first(where: { $0.pkg == clock }) {
+                liveNow.append(LiveActivity(key: "timer|" + clock, pkg: clock, title: "Timer", text: "",
+                                            when: (Date().timeIntervalSince1970 + t.seconds) * 1000, chronometer: true,
+                                            countDown: true, progress: 0, progressMax: 0))
+            }
             AppIcons.fetch(liveNow.map(\.pkg), serial: s)
             DispatchQueue.main.async { self.liveActivities.update(liveNow) }
         }
@@ -616,7 +623,10 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
                                             countDown: live.countDown, progress: live.progress, progressMax: live.max))
                 continue
             }
-            if PhoneOutput.isBackgroundNotification(head) { continue }
+            if PhoneOutput.isBackgroundNotification(head) {
+                if pkg.lowercased().contains("clock") { clockRunning = pkg }
+                continue
+            }
             if title.isEmpty && text.isEmpty { continue }
             live.insert(key)
             let id = "\(key)|\(when)|\(text.hashValue)"

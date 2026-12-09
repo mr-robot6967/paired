@@ -135,12 +135,14 @@ struct TitleBar: View {
     var recents: () -> Void
     var apps: () -> Void
     var notifications: () -> Void
+    var recentFiles: () -> Void
     var body: some View {
         HStack(spacing: 14) {
             Button(action: close) { Image(systemName: "xmark") }.help("Close")
             Spacer(minLength: 0)
             Text(model.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 0)
+            Button(action: recentFiles) { Image(systemName: "photo.on.rectangle.angled") }.help("Recent photos & files: drag them to your Mac")
             Button(action: notifications) { Image(systemName: "bell") }.help("Notifications  ⌘4")
             Button(action: home) { Image(systemName: "circle") }.help("Home  ⌘1")
             Button(action: apps) { Image(systemName: "square.grid.2x2") }.help("All apps  ⌘3")
@@ -1328,6 +1330,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Also here: on a crowded or notched menu bar the Paired icon can be hidden.
         phoneMenu.addItem(withTitle: "Set Up Touch ID Unlock…", action: #selector(goUnlockSetUp), keyEquivalent: "").target = self
         phoneMenu.addItem(withTitle: "Forget Saved Phone PIN", action: #selector(goUnlockForget), keyEquivalent: "").target = self
+        phoneMenu.addItem(withTitle: "Recent Photos & Files…", action: #selector(showRecents), keyEquivalent: "").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
                                   ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
@@ -1601,10 +1604,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             home: { [weak self] in self?.session?.key(3) },
             recents: { [weak self] in self?.session?.key(187) },
             apps: { [weak self] in self?.session?.allApps() },
-            notifications: { [weak self] in self?.session?.notifications() }))
+            notifications: { [weak self] in self?.session?.notifications() },
+            recentFiles: { [weak self] in self?.showRecents() }))
         root.addSubview(drag)
         root.addSubview(sv)
         root.addSubview(bar)
+        titleBar = bar
         let banner = NSHostingView(rootView: ControlBanner { [weak self] in self?.companion.showControlHelp() })
         root.addSubview(banner)
         blockedWatch = model.$controlBlocked.sink { banner.isHidden = !$0 }
@@ -1694,6 +1699,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     let hotKeys = HotKeys()
+    let recents = RecentsPanel()
+    var titleBar: NSView?
+    @objc func showRecents() {
+        guard let serial = session?.serial ?? companion.serial else { clog("recents: phone not connected"); return }
+        // After the menu (if that's where this came from) has closed, or the panel closes with it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if let bar = self.titleBar, self.mirror?.isVisible == true { self.recents.show(relativeTo: bar, serial: serial) }
+            else if let content = self.splash.contentView, self.splash.isVisible { self.recents.show(relativeTo: content, serial: serial) }
+            else { clog("recents: open the phone window first"); return }
+            clog("recents: shown")
+        }
+    }
 
     // MARK: the phone says it's in use from the Mac (like an iPhone in iPhone Mirroring)
 

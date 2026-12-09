@@ -248,3 +248,36 @@ extension PhoneOutput {
     }
 }
 
+extension PhoneOutput {
+    // Timers set in a clock app, from `dumpsys alarm`: the app and seconds left. Clock apps such as ColorOS's keep
+    // the countdown out of their notification ("Clock is running"), but its alarm says when it goes off:
+    //   "... Alarm{7d8b878 type 2 ... com.coloros.alarmclock} uid ..."
+    //   "  tag=*walarm*:oplus.intent.action.TIMER.ALERT"
+    //   "  type=ELAPSED_WAKEUP origWhen=+9m57s811ms window=0 ..."
+    static func clockTimers(_ dump: String) -> [(pkg: String, seconds: Double)] {
+        let lines = dump.split(separator: "\n").map(String.init)
+        var out: [(pkg: String, seconds: Double)] = []
+        for (i, line) in lines.enumerated() where line.contains("tag=") && line.uppercased().contains("TIMER") {
+            guard i > 0, i + 1 < lines.count else { continue }
+            let alarm = lines[i - 1]
+            guard let close = alarm.range(of: "} uid") else { continue }
+            let pkg = String(alarm[..<close.lowerBound].split(separator: " ").last ?? "")
+            guard pkg.lowercased().contains("clock") else { continue }   // a clock app's timer, not system timers
+            guard let r = lines[i + 1].range(of: "origWhen=+") else { continue }
+            let spec = lines[i + 1][r.upperBound...].prefix { $0 != " " }
+            var total = 0.0, number = ""
+            var rest = Substring(spec)
+            while let c = rest.first {
+                if c.isNumber { number.append(c); rest = rest.dropFirst(); continue }
+                let unit: String
+                if rest.hasPrefix("ms") { unit = "ms"; rest = rest.dropFirst(2) } else { unit = String(c); rest = rest.dropFirst() }
+                let n = Double(number) ?? 0
+                number = ""
+                switch unit { case "d": total += n * 86400; case "h": total += n * 3600; case "m": total += n * 60
+                              case "s": total += n; case "ms": total += n / 1000; default: break }
+            }
+            out.append((pkg, total))
+        }
+        return out.sorted { $0.seconds < $1.seconds }
+    }
+}
