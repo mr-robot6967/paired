@@ -33,6 +33,14 @@ enum AppIcons {
         return FileManager.default.fileExists(atPath: f.path)
     }
 
+    // Every phone app Paired has shown a notification for (their icons are cached), by name.
+    static func knownApps() -> [(pkg: String, name: String)] {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return files.filter { $0.hasSuffix(".png") }.map { String($0.dropLast(4)) }
+            .map { (pkg: $0, name: Companion.appName($0)) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     static func cached(_ pkg: String) -> URL? {
         guard let f = file(pkg), FileManager.default.fileExists(atPath: f.path) else { return nil }
         return f

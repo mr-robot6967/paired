@@ -40,6 +40,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private var notifierPkg: [String: String] = [:]   // Mac notification id -> phone app, for ones its notifier posted   // phone notification key -> Mac notification ids
     private var seeded = false
     private(set) var callState = 0   // 0 idle, 1 ringing, 2 in a call
+    var phoneLocked: Bool?           // the phone's lock screen is showing (checked with the ringer mode, every few seconds)
     private var callConnected = true
     private var inputChecked: String?   // phone known to accept taps and keys from this Mac
     private var toldInputBlocked = false
@@ -179,7 +180,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private func findPhone() -> String? {
         let lines = adb(["devices"]).split(separator: "\n").dropFirst().map(String.init)
         let ready = lines.filter { $0.hasSuffix("device") }.map { String($0.split(separator: "\t").first ?? "") }
-        if !UserDefaults.standard.bool(forKey: "ignoreUSB"), let usb = ready.first(where: { !$0.contains(":") }) { return usb }
+        if !UserDefaults.standard.bool(forKey: "ignoreUSB"), let usb = ready.first(where: { $0.isUSBSerial }) { return usb }
         if let tcp = ready.first(where: { $0.contains(":") }) { return tcp }
         // Not connected: try the saved addresses every ~30 s.
         guard tickCount % 3 == 1 || retryNow else { return nil }   // ~every 9 s (odd ticks also run on battery)
@@ -190,6 +191,15 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         for ip in known + found {
             if let s = Session.connectVerified(ip, known: known) {
                 if found.contains(ip) { DispatchQueue.main.async { self.app?.addresses = [ip] + (self.app?.addresses ?? []) } }
+                return s
+            }
+        }
+        // Not at a saved address: the phone's own Wireless debugging announces itself on this Wi-Fi (no cable needed).
+        for ep in Session.wirelessPhones() {
+            let parts = ep.split(separator: ":")
+            if let ip = parts.first.map(String.init), let port = parts.last.flatMap({ Int($0) }),
+               let s = Session.connectVerified(ip, port: port, known: known) {
+                clog("found the phone through its Wireless debugging")
                 return s
             }
         }
@@ -241,8 +251,9 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             return
         }
         if s != inputChecked && (s != before || tickCount % 5 == 0) { checkControl(s) }
-        let modes = adb(["-s", s, "shell", "settings get global mode_ringer; settings get global zen_mode"]).split(separator: "\n")
-        if modes.count == 2 {
+        let modes = adb(["-s", s, "shell", "settings get global mode_ringer; settings get global zen_mode; dumpsys window policy | grep -m1 -E '^ *showing='"]).split(separator: "\n")
+        if modes.count >= 3 { phoneLocked = PhoneOutput.lockScreenShowing(String(modes[2])) }
+        if modes.count >= 2 {
             let r = Int(modes[0].trimmingCharacters(in: .whitespaces)) ?? 2, z = Int(modes[1].trimmingCharacters(in: .whitespaces)) ?? 0
             if r != ringer || z != zen { clog("phone mode: ringer \(r), dnd \(z)") }
             ringer = r; zen = z
@@ -653,7 +664,8 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         // Like an iPhone's "Show Previews: When Unlocked": while this Mac is locked, show just the app and
         // "Notification"; the sender and message fill in when you unlock it.
         let macLocked = Companion.macLocked()
-        for n in fresh.prefix(5) {
+        let muted = mutedApps
+        for n in fresh.filter({ !muted.contains($0.pkg) }).prefix(5) {
             delivered[n.phoneKey, default: []].append(n.key)
             let name = Companion.appName(n.pkg), sound = ringer == 2 && zen == 0
             let full = (title: n.title, body: previews ? n.text : "New notification")
@@ -789,6 +801,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     }
 
     @objc func showSetup() { app?.showOnboarding() }
+    @objc func showConnectSetup() { app?.showConnectSetup() }
 
     // MARK: open when the phone connects (like iPhone Mirroring)
     var openOnConnect: Bool {
@@ -822,6 +835,41 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
     }
     @objc func toggleNotifiers() { Notifiers.enabled.toggle() }
+
+    // Per app, like iPhone notifications on a Mac ("Mirror iPhone Notifications From"): apps you've turned off here
+    // still notify on the phone, just not on the Mac.
+    var mutedApps: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "mutedApps") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "mutedApps") }
+    }
+
+    // Like iPhone Mirroring's "Revoke iPhone Access": Paired stops connecting to this phone and forgets everything it
+    // knows about it (its address, identity, saved PIN, remembered keypad). Setting it up again starts from scratch.
+    @objc func forgetPhone() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Forget this phone?"
+        alert.informativeText = "Paired stops connecting to it and removes its saved PIN. You can set it up again at any time."
+        let forget = alert.addButton(withTitle: "Forget Phone")
+        forget.hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let current = serial
+        if let phone = unlockID { UnlockStore.delete(phone) }
+        DispatchQueue.main.async { self.app?.closeMirror() }
+        queue.async {
+            if let s = current {
+                // The pairing secret and helper files Paired left on the phone, then let go of the link.
+                _ = self.adb(["-s", s, "shell", "rm -f \(Session.tokenPath) \(Session.helpersPath) /data/local/tmp/paired-server.jar"])
+                if s.contains(":") { _ = self.adb(["disconnect", s]) }
+            }
+            let d = UserDefaults.standard
+            for key in ["phoneSerial", "phoneToken", "addresses", "name", "phoneNets", "phoneMACs", "mutedApps", "callAudioUnsupported"] { d.removeObject(forKey: key) }
+            for key in d.dictionaryRepresentation().keys where key.hasPrefix("keypad.") || key.hasPrefix("toldCallSilent-") { d.removeObject(forKey: key) }
+            clog("phone forgotten")
+            DispatchQueue.main.async { self.app?.model.name = "Phone"; self.app?.showConnectSetup() }
+        }
+    }
     @objc func installUpdate() { updater.install() }
     @objc func checkUpdates() { updater.check(userInitiated: true) }
     @objc func toggleAutoUpdate() { updater.automatic.toggle() }
@@ -1315,7 +1363,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         let connected = serial != nil && nearby
         let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         let name = connected ? (charging ? "iphone.radiowaves.left.and.right" : "iphone") : "iphone.slash"
-        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Paired")?.withSymbolConfiguration(cfg)
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: connected ? "Paired, phone connected" : "Paired, phone not connected")?.withSymbolConfiguration(cfg)
         img?.isTemplate = true
         if updater.available != nil, let symbol = img {
             // Update available: the icon with a small blue dot, drawn per-appearance so it suits light and dark menu bars.
@@ -1457,63 +1505,56 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         }
 
         menu.addItem(.separator())
-        if ready && app?.model.controlBlocked == true {
-            menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
+        if ready {
+            if app?.model.controlBlocked == true {
+                menu.addItem(item("Allow Control from This Mac…", "exclamationmark.triangle.fill", #selector(showControlHelp)))
+            }
+            menu.addItem(item("Open Phone", "iphone", #selector(openPhone), key: "o"))
+            // One row for lock and unlock: whichever applies now.
+            let locked = app?.session?.phoneLocked ?? phoneLocked
+            if locked == false {
+                let lock = item("Lock Phone", "lock.fill", #selector(lockPhone), key: "l")
+                lock.keyEquivalentModifierMask = [.command, .option]      // ⌥⌘L works from any app
+                menu.addItem(lock)
+            } else {
+                let unlock = item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), key: "u")
+                unlock.keyEquivalentModifierMask = [.command, .option]    // ⌥⌘U works from any app
+                menu.addItem(unlock)
+            }
+            menu.addItem(.separator())
+
+            let phone = NSMenu()
+            phone.addItem(item("Phone (Contacts & Keypad)…", "phone.fill", #selector(openDialer)))
+            phone.addItem(item("Messages on the Web", "message.fill", #selector(openMessages)))
+            phone.addItem(item("WhatsApp", "bubble.left.and.bubble.right.fill", #selector(openWhatsApp)))
+            phone.addItem(item("Personal Hotspot", "personalhotspot", #selector(openHotspot)))
+            phone.addItem(.separator())
+            phone.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
+            menu.addItem(submenu("Phone", "phone", phone))
+
+            let send = NSMenu()
+            send.addItem(item("Send Files to Phone…", "square.and.arrow.up", #selector(sendFiles)))
+            send.addItem(item("Open This Page on Phone", "safari", #selector(sendPageToPhone)))
+            send.addItem(.separator())
+            send.addItem(item("Mark Up on Phone…", "pencil.tip.crop.circle", #selector(markUpOnPhone)))
+            send.addItem(item("Sketch on Phone", "scribble", #selector(sketchOnPhone)))
+            menu.addItem(submenu("Send to Phone", "paperplane", send))
+
+            let from = NSMenu()
+            from.addItem(item("Recent Photos & Files…", "photo.on.rectangle.angled", #selector(showRecentFiles)))
+            from.addItem(item("Import Recent Photos", "square.and.arrow.down", #selector(importPhotos)))
+            from.addItem(item("Take Photo with Phone", "camera.fill", #selector(takePhoto)))
+            from.addItem(item("Copy Phone Screen", "rectangle.on.rectangle", #selector(copyPhoneScreen)))
+            menu.addItem(submenu("From Phone", "arrow.down.to.line", from))
+        } else {
+            menu.addItem(item("Connect Your Phone…", "iphone.badge.plus", #selector(showConnectSetup)))
+            if requireBluetooth && !nearby {
+                menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))
+            }
         }
-        menu.addItem(item("Open Phone", "iphone", #selector(openPhone), enabled: ready, key: "o"))
-        let unlockItem = item("Unlock Phone", "lock.open.fill", #selector(unlockPhone), enabled: ready, key: "u")
-        unlockItem.keyEquivalentModifierMask = [.command, .option]   // ⌥⌘U works from any app
-        menu.addItem(unlockItem)
-        let lockItem = item("Lock Phone", "lock.fill", #selector(lockPhone), enabled: ready, key: "l")
-        lockItem.keyEquivalentModifierMask = [.command, .option]     // ⌥⌘L works from any app
-        menu.addItem(lockItem)
         menu.addItem(.separator())
-        menu.addItem(section("Phone"))
-        menu.addItem(item("Phone…", "phone.fill", #selector(openDialer), enabled: ready))
-        menu.addItem(item("Messages on the Web", "message.fill", #selector(openMessages)))
-        menu.addItem(item("WhatsApp", "bubble.left.and.bubble.right.fill", #selector(openWhatsApp)))
-        menu.addItem(item("Personal Hotspot", "personalhotspot", #selector(openHotspot), enabled: ready))
 
-        menu.addItem(.separator())
-        menu.addItem(section("Share"))
-        menu.addItem(item("Send Files to Phone…", "square.and.arrow.up", #selector(sendFiles), enabled: ready))
-        menu.addItem(item("Import Recent Photos", "photo.on.rectangle", #selector(importPhotos), enabled: ready))
-        menu.addItem(item("Open This Page on Phone", "safari", #selector(sendPageToPhone), enabled: ready))
-        menu.addItem(item("Take Photo with Phone", "camera.fill", #selector(takePhoto), enabled: ready))
-        menu.addItem(item("Copy Phone Screen", "rectangle.on.rectangle", #selector(copyPhoneScreen), enabled: ready))
-        menu.addItem(item("Mark Up on Phone…", "pencil.tip.crop.circle", #selector(markUpOnPhone), enabled: ready))
-        menu.addItem(item("Sketch on Phone", "scribble", #selector(sketchOnPhone), enabled: ready))
-
-        menu.addItem(.separator())
-        menu.addItem(item("Find My Phone…", "location.magnifyingglass", #selector(findPhone(_:))))
-        if requireBluetooth && !nearby {
-            menu.addItem(item("Bluetooth Settings…", "antenna.radiowaves.left.and.right", #selector(openBluetoothSettings)))
-        }
-
-        let settings = NSMenu()
-        settings.addItem(toggle("Show Phone Notifications", #selector(toggleNotify), notify))
-        settings.addItem(toggle("Show Message Previews", #selector(togglePreviews), previews))
-        settings.addItem(toggle("Play Call Audio on Mac", #selector(toggleCallAudio), callAudioOn))
-        settings.addItem(toggle("Only When Connected by Bluetooth", #selector(toggleBluetooth), requireBluetooth))
-        settings.addItem(toggle("Louder Phone Sound", #selector(toggleSoundBoost), Audio.boostOn))
-        settings.addItem(toggle("Show Notifications as the Phone App", #selector(toggleNotifiers), Notifiers.enabled))
-        settings.addItem(toggle("Show Live Activities in the Menu Bar", #selector(toggleLiveActivities), LiveActivities.enabled))
-        settings.addItem(toggle("Silence Phone When Mac Rings", #selector(toggleSilencePhone), silencePhone))
-        settings.addItem(.separator())
-        settings.addItem(item("Set Up Touch ID Unlock…", "touchid", #selector(setUpUnlock), enabled: unlockID != nil))
-        settings.addItem(toggle("Unlock Without Asking for Touch ID", #selector(toggleAuthenticateAutomatically), UnlockStore.authenticateAutomatically))
-        if unlockSaved { settings.addItem(item("Forget Saved Phone PIN", "trash", #selector(forgetUnlock))) }
-        settings.addItem(.separator())
-        settings.addItem(toggle("Open When Phone Connects", #selector(toggleOpenOnConnect), openOnConnect))
-        settings.addItem(toggle("Unlock with Touch ID When It Opens", #selector(toggleUnlockOnOpen), unlockOnOpen))
-        settings.addItem(toggle("Open at Login", #selector(toggleLogin), loginEnabled))
-        settings.addItem(toggle("Check for Updates Automatically", #selector(toggleAutoUpdate), updater.automatic))
-        let si = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
-        si.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        si.submenu = settings
-        menu.addItem(si)
-
-        menu.addItem(item("Set Up Paired…", "sparkles", #selector(showSetup)))
+        menu.addItem(item("Settings…", "gearshape", #selector(showSettings), key: ","))
         if let u = updater.available {
             menu.addItem(item(updater.installing ? "Installing Update…" : "Update to Paired \(u.version)…",
                               "arrow.down.circle.fill", #selector(installUpdate), enabled: !updater.installing))
@@ -1521,8 +1562,17 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
             menu.addItem(item("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkUpdates)))
         }
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit Paired", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quit)
+        menu.addItem(NSMenuItem(title: "Quit Paired", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    @objc func showRecentFiles() { app?.showRecents() }
+    @objc func showSettings() { app?.showSettings() }
+
+    private func submenu(_ title: String, _ symbol: String, _ menu: NSMenu) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        i.submenu = menu
+        return i
     }
 }
 

@@ -71,7 +71,7 @@ struct CallView: View {
                 .font(.system(size: 7.5, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 14, height: 14)
-                .background(LinearGradient(colors: [Color(red: 0.37, green: 0.87, blue: 0.45), Color(red: 0.16, green: 0.72, blue: 0.29)],
+                .background(LinearGradient(colors: [Color(nsColor: .systemGreen).opacity(0.82), Color(nsColor: .systemGreen)],
                                            startPoint: .top, endPoint: .bottom),
                             in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
             Text(model.device.isEmpty ? "Phone" : "Phone · \(model.device)")
@@ -82,8 +82,9 @@ struct CallView: View {
         }
     }
 
-    private static let red = Color(red: 1, green: 0.23, blue: 0.19)
-    private static let green = Color(red: 0.2, green: 0.78, blue: 0.35)
+    // The system's own red and green: they adapt to light, dark and Increase Contrast.
+    private static let red = Color(nsColor: .systemRed)
+    private static let green = Color(nsColor: .systemGreen)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

@@ -105,7 +105,7 @@ struct DialerView: View {
                         Button { model.query += k.0 } label: {
                             VStack(spacing: 0) {
                                 Text(k.0).font(.system(size: 24, weight: .regular))
-                                Text(k.1).font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary).frame(height: 10)
+                                Text(k.1).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).frame(height: 12)
                             }
                             .frame(width: 64, height: 64)
                             .background(Color.secondary.opacity(0.14), in: Circle())

@@ -177,5 +177,52 @@ check(timers.count == 2, "two clock timers, not the system's call timer")
 check(timers.first?.pkg == "com.coloros.alarmclock" && abs((timers.first?.seconds ?? 0) - 597.811) < 0.01, "ColorOS timer: 9m57.8s left")
 check(timers.last.map { $0.seconds == 3723 } == true, "Google Clock timer: 1h2m3s left")
 
+// Connecting without a cable
+let mdns = """
+List of discovered mdns services
+adb-ABCD1234EFGH5678-AbCdEf\t_adb-tls-connect._tcp.\t192.168.7.21:39421
+adb-ABCD1234EFGH5678-AbCdEf\t_adb-tls-pairing._tcp.\t192.168.7.21:41234
+adb-OTHER-xyz\t_adb._tcp.\t192.168.7.50:5555
+"""
+let services = PhoneOutput.mdnsServices(mdns)
+check(services.count == 2, "two Wi-Fi debugging services found, classic _adb ignored")
+check(services.first == MDNSService(name: "adb-ABCD1234EFGH5678-AbCdEf", kind: .connect, endpoint: "192.168.7.21:39421"), "connect service parsed")
+check(services.last?.kind == .pairing && services.last?.endpoint == "192.168.7.21:41234", "pairing service parsed")
+check(PhoneOutput.mdnsServices("List of discovered mdns services\n").isEmpty, "nothing advertised")
+check(PhoneOutput.isEndpoint("192.168.7.21:5555") && !PhoneOutput.isEndpoint("192.168.7.21") && !PhoneOutput.isEndpoint("192.168.7.300:5555")
+      && !PhoneOutput.isEndpoint("host.example.com:5555") && !PhoneOutput.isEndpoint("1.2.3:5555") && !PhoneOutput.isEndpoint("1.2.3.4:0"), "endpoint format")
+check(PhoneOutput.isPrivateEndpoint("192.168.9.5:3000") && PhoneOutput.isPrivateEndpoint("10.0.0.2:3000") && PhoneOutput.isPrivateEndpoint("172.20.1.1:3000")
+      && PhoneOutput.isPrivateEndpoint("100.72.1.1:5555") && PhoneOutput.isPrivateEndpoint("169.254.3.3:1234"), "home, office, Tailscale addresses are allowed")
+check(!PhoneOutput.isPrivateEndpoint("8.8.8.8:5555") && !PhoneOutput.isPrivateEndpoint("172.32.0.1:5555") && !PhoneOutput.isPrivateEndpoint("100.63.0.1:5555")
+      && !PhoneOutput.isPrivateEndpoint("203.0.113.9:5555"), "public addresses are refused")
+check(PhoneOutput.isPairingCode("012345") && !PhoneOutput.isPairingCode("12345") && !PhoneOutput.isPairingCode("1234567") && !PhoneOutput.isPairingCode("12a456"), "6-digit pairing code")
+let ok = PhoneOutput.pairOutcome("Successfully paired to 192.168.7.21:41234 [guid=adb-ABCD1234EFGH5678-AbCdEf]")
+check(ok.ok && ok.serial == "ABCD1234EFGH5678", "pairing success gives the phone's serial")
+check(!PhoneOutput.pairOutcome("Failed: Wrong password or connection was dropped.").ok, "wrong code fails")
+check(PhoneOutput.pairOutcome("error: protocol fault (couldn't read status): connection reset").message.contains("try again"), "other failure has advice")
+check(PhoneOutput.serialFromServiceName("adb-ABC-123-xyz") == "ABC-123" && PhoneOutput.serialFromServiceName("nope") == nil, "serial from service name")
+check("adb-ABCD1234EFGH5678-AbCdEf._adb-tls-connect._tcp".isDiscoveredName && !"adb-ABCD1234EFGH5678-AbCdEf._adb-tls-connect._tcp".isUSBSerial
+      && "ABCD1234EFGH5678".isUSBSerial && !"192.168.7.2:5555".isUSBSerial, "discovered names are neither USB nor addresses")
+let usb = """
++-o Root  <class IORegistryEntry>
+  +-o AppleT8112USBXHCI@00000000  <class AppleUSBXHCI>
+    +-o RMX3869@01100000  <class IOUSBHostDevice>
+      | {
+      |   "idVendor" = 8921
+      |   "USB Product Name" = "RMX3869"
+      | }
+    +-o Magic Keyboard@01200000  <class IOUSBHostDevice>
+      | {
+      |   "idVendor" = 1452
+      |   "USB Product Name" = "Magic Keyboard"
+      | }
+"""
+check(PhoneOutput.androidUSBPhone(usb) == "RMX3869", "phone on USB spotted by its maker")
+check(PhoneOutput.androidUSBPhone("+-o Mouse@1 <class IOUSBHostDevice>\n  \"idVendor\" = 1452\n") == nil, "an Apple keyboard isn't a phone")
+
+check(PhoneOutput.isOwnEndpoint("192.168.7.10:41234", ownAddresses: ["192.168.7.10", "10.0.0.2"]), "an advertisement from this Mac itself is ignored")
+check(PhoneOutput.isOwnEndpoint("127.0.0.1:41234", ownAddresses: []), "loopback is ignored")
+check(!PhoneOutput.isOwnEndpoint("192.168.7.22:41234", ownAddresses: ["192.168.7.10"]), "the phone is not ignored")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

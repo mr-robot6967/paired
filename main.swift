@@ -25,7 +25,10 @@ final class Model: ObservableObject {
     @Published var toolbar = false
     @Published var controlBlocked = false
     @Published var wallpaper: NSImage? = Wallpaper.cached()
-    @Published var drift = false   // the wallpaper's slow drift on "Connecting to…"   // the phone's own, for "Connecting to…"
+    @Published var drift = false   // the wallpaper's slow drift on "Connecting to…"
+    @Published var needsSetup = false   // the phone can't be found: offer the Connect Your Phone window
+    @Published var inUse = false        // you picked the phone up: mirroring waits until it's locked again
+    var openSetup: (() -> Void)?   // the phone's own, for "Connecting to…"
 }
 
 // The phone's wallpaper (lock screen's if it has its own), kept in Paired's cache folder and refreshed on connect.
@@ -86,6 +89,12 @@ struct Splash: View {
                         if connecting {
                             Text("Connecting to").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.78))
                             Text(model.name).font(.system(size: 27, weight: .semibold)).foregroundStyle(.white)
+                        } else if model.inUse {
+                            Text("\(model.name) is in use").font(.system(size: 21, weight: .semibold)).foregroundStyle(.white)
+                            Text(model.status).font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
+                        } else if model.needsSetup {
+                            Text("Unable to connect to your phone").font(.system(size: 21, weight: .semibold)).foregroundStyle(.white)
+                            Text(model.status).font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
                         } else {
                             Text(model.name).font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                             Text(model.status).font(.system(size: 14)).foregroundStyle(.white.opacity(0.8))
@@ -96,6 +105,15 @@ struct Splash: View {
                     .padding(.horizontal, 26)
                     .shadow(color: .black.opacity(0.25), radius: 8, y: 1)
                     .animation(.easeInOut(duration: 0.25), value: model.status)
+                    if model.needsSetup {
+                        Button { model.openSetup?() } label: {
+                            Text("Connect Your Phone…").font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                                .padding(.horizontal, 16).frame(height: 32)
+                                .background(.white.opacity(0.22), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 150)
+                    }
                 }
                 .frame(width: w, height: h)
                 .clipShape(RoundedRectangle(cornerRadius: w * 0.115, style: .continuous))
@@ -106,12 +124,18 @@ struct Splash: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.84), value: model.shown)
         .onAppear {
             DispatchQueue.main.async { model.shown = true }
-            if !model.drift { withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { model.drift = true } }
+            // Reduce Motion: the wallpaper holds still (Apple's guidance: no automatic, repeating animation).
+            if !model.drift, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { model.drift = true }
+            }
         }
     }
 
     @ViewBuilder private func background(width w: CGFloat, height h: CGFloat) -> some View {
-        if let image = model.wallpaper {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            // Reduce Transparency: no blurred picture behind the text, a plain system surface.
+            Color(nsColor: .windowBackgroundColor).frame(width: w, height: h)
+        } else if let image = model.wallpaper {
             Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
                 .frame(width: w, height: h)
                 .blur(radius: 26)
@@ -119,8 +143,7 @@ struct Splash: View {
                 .offset(x: model.drift ? w * 0.04 : -w * 0.04, y: model.drift ? -h * 0.03 : h * 0.03)
                 .saturation(1.15)
         } else {   // before the first wallpaper arrives: a deep blue like Apple's
-            LinearGradient(colors: [Color(red: 0.13, green: 0.20, blue: 0.55), Color(red: 0.30, green: 0.36, blue: 0.85),
-                                    Color(red: 0.10, green: 0.12, blue: 0.35)],
+            LinearGradient(colors: [Color(nsColor: .systemIndigo).opacity(0.8), Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo).opacity(0.55)],
                            startPoint: model.drift ? .topLeading : .top, endPoint: model.drift ? .bottomTrailing : .bottom)
         }
     }
@@ -138,15 +161,15 @@ struct TitleBar: View {
     var recentFiles: () -> Void
     var body: some View {
         HStack(spacing: 14) {
-            Button(action: close) { Image(systemName: "xmark") }.help("Close")
+            Button(action: close) { Image(systemName: "xmark").accessibilityLabel("Close") }.help("Close")
             Spacer(minLength: 0)
             Text(model.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 0)
-            Button(action: recentFiles) { Image(systemName: "photo.on.rectangle.angled") }.help("Recent photos & files: drag them to your Mac")
-            Button(action: notifications) { Image(systemName: "bell") }.help("Notifications  ⌘4")
-            Button(action: home) { Image(systemName: "circle") }.help("Home  ⌘1")
-            Button(action: apps) { Image(systemName: "square.grid.2x2") }.help("All apps  ⌘3")
-            Button(action: recents) { Image(systemName: "square.on.square") }.help("Recent apps  ⌘2")
+            Button(action: recentFiles) { Image(systemName: "photo.on.rectangle.angled").accessibilityLabel("Recent photos and files") }.help("Recent photos & files: drag them to your Mac")
+            Button(action: notifications) { Image(systemName: "bell").accessibilityLabel("Notifications") }.help("Notifications  ⌘5")
+            Button(action: home) { Image(systemName: "circle").accessibilityLabel("Home") }.help("Home  ⌘1")
+            Button(action: apps) { Image(systemName: "square.grid.2x2").accessibilityLabel("All apps") }.help("All apps  ⌘3")
+            Button(action: recents) { Image(systemName: "square.on.square").accessibilityLabel("Recent apps") }.help("Recent apps  ⌘2")
         }
         .buttonStyle(.plain)
         .font(.system(size: 12, weight: .medium))
@@ -606,12 +629,12 @@ final class Session {
 
 
     // Connect to a wireless address and make sure it's the same phone we've paired with before.
-    static func connectVerified(_ ip: String, known: [String]) -> String? {
-        let serial = "\(ip):5555"
+    static func connectVerified(_ ip: String, port: Int = 5555, known: [String]) -> String? {
+        let serial = "\(ip):\(port)"
         // adb connect waits ~75 s on an address that's gone; check the port answers within 3 s first.
         let probe = Process()
         probe.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
-        probe.arguments = ["-z", "-G", "3", ip, "5555"]   // 3 s: an idle phone's Wi-Fi can be slow to answer
+        probe.arguments = ["-z", "-G", "3", ip, String(port)]   // 3 s: an idle phone's Wi-Fi can be slow to answer
         probe.standardOutput = FileHandle.nullDevice
         probe.standardError = FileHandle.nullDevice
         guard (try? probe.run()) != nil else { return nil }
@@ -644,6 +667,85 @@ final class Session {
         establishToken(serial)
         return true
     }
+    // This phone, learned the moment you set it up yourself (plugged in, or paired with the code on its screen).
+    static func rememberPhone(_ s: String) {
+        let id = adb(["-s", s, "shell", "getprop", "ro.serialno"])
+        if !id.isEmpty { UserDefaults.standard.set(id, forKey: "phoneSerial") }
+        establishToken(s)
+    }
+
+    // MARK: Android's Wireless debugging (Android 11+): no cable, found by the phone advertising itself on Wi-Fi
+
+    // Bonjour first (built in), then whatever adb's own discovery lists.
+    static func mdnsServices() -> [MDNSService] {
+        var all = Bonjour.shared.snapshot()
+        for s in PhoneOutput.mdnsServices(adb(["mdns", "services"], timeout: 8)) where !all.contains(s) { all.append(s) }
+        let own = ownAddresses()
+        return all.filter { !PhoneOutput.isOwnEndpoint($0.endpoint, ownAddresses: own) }
+    }
+
+    // Every IPv4 address of this Mac.
+    static func ownAddresses() -> Set<String> {
+        var out = Set<String>()
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return out }
+        defer { freeifaddrs(list) }
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let a = p.pointee.ifa_addr, a.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var addr = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if let s = inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) { out.insert(String(cString: s)) }
+        }
+        return out
+    }
+
+    // Our own phone only (its hardware serial is in the service name), and only addresses on a private network.
+    // adb itself refuses a phone that was never paired with this Mac.
+    static func wirelessPhones() -> [String] {
+        guard let serial = UserDefaults.standard.string(forKey: "phoneSerial"), !serial.isEmpty else { return [] }
+        return mdnsServices().filter { $0.kind == .connect && $0.name.hasPrefix("adb-\(serial)-") && PhoneOutput.isPrivateEndpoint($0.endpoint) }.map(\.endpoint)
+    }
+
+    // `adb pair`. The code goes in on stdin, not the command line, where other programs could read it.
+    static func pair(endpoint: String, code: String) -> (ok: Bool, serial: String?, message: String) {
+        guard PhoneOutput.isPrivateEndpoint(endpoint) else { return (false, nil, "That address isn't on your own network. Use the address shown on the phone's pairing screen.") }
+        guard PhoneOutput.isPairingCode(code) else { return (false, nil, "The pairing code is 6 digits.") }
+        // adb waits half a minute on an address nobody answers: check the pairing screen is really there first.
+        let parts = endpoint.split(separator: ":")
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+        probe.arguments = ["-z", "-G", "3", String(parts[0]), String(parts.last ?? "")]
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        if (try? probe.run()) != nil {
+            probe.waitUntilExit()
+            if probe.terminationStatus != 0 {
+                clog("pairing: the phone's pairing screen didn't answer")
+                return (false, nil, "Unable to reach your phone. Keep the pairing screen open on it, on the same Wi-Fi network as this Mac.")
+            }
+        }
+        let p = Process(), input = Pipe(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: ADB)
+        p.arguments = ["pair", endpoint]
+        p.standardInput = input
+        p.standardOutput = out
+        p.standardError = out
+        guard (try? p.run()) != nil else { return (false, nil, "Couldn't start adb.") }
+        input.fileHandleForWriting.write(Data((code + "\n").utf8))
+        try? input.fileHandleForWriting.close()
+        let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: kill)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        kill.cancel()
+        let outcome = PhoneOutput.pairOutcome(String(decoding: data, as: UTF8.self))
+        let raw = String(decoding: data, as: UTF8.self).lowercased()
+        clog(outcome.ok ? "pairing: succeeded"
+             : raw.contains("wrong password") ? "pairing: the phone refused the code (wrong or expired)"
+             : "pairing: failed (\(raw.split(separator: "\n").last.map { String($0.prefix(60)) } ?? "no answer"))")
+        return outcome
+    }
+
     static func establishToken(_ serial: String) {
         var t = adb(["-s", serial, "shell", "cat \(tokenPath) 2>/dev/null"])
         if t.count < 32 {
@@ -1246,8 +1348,8 @@ final class ScreenView: NSView {
             case "1": s.key(3)          // home
             case "2": s.key(187)        // recent apps
             case "3": s.allApps()
-            case "4": s.notifications()
-            case "5": s.quickSettings()
+            case "4": s.quickSettings()     // like iPhone Mirroring's ⌘4 (Control Center)
+            case "5": s.notifications()
             case "v": if let t = NSPasteboard.general.string(forType: .string) { s.paste(t) }
             case "c": s.key(31, meta: 0x1000 | 0x2000)  // ctrl+c on the phone
             case "a": s.key(29, meta: 0x1000 | 0x2000)  // ctrl+a
@@ -1320,7 +1422,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: stopForLock)
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: stopForLock)
         let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu()
-        sub.addItem(withTitle: "Close Window", action: #selector(closeWindowAction), keyEquivalent: "w").target = self
+        sub.addItem(withTitle: "About Paired", action: #selector(showAbout), keyEquivalent: "").target = self
+        sub.addItem(.separator())
+        sub.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        sub.addItem(.separator())
+        sub.addItem(withTitle: "Hide Paired", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = sub.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        sub.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        sub.addItem(.separator())
         sub.addItem(withTitle: "Quit Paired", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.submenu = sub; menu.addItem(item)
         let phoneItem = NSMenuItem(), phoneMenu = NSMenu(title: "Phone")
@@ -1333,8 +1443,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         phoneMenu.addItem(withTitle: "Recent Photos & Files…", action: #selector(showRecents), keyEquivalent: "").target = self
         phoneMenu.addItem(.separator())
         for (title, key, sel) in [("Home", "1", #selector(goHome)), ("Recent Apps", "2", #selector(goRecents)),
-                                  ("All Apps", "3", #selector(goApps)), ("Notifications", "4", #selector(goNotifications)),
-                                  ("Quick Settings", "5", #selector(goQuickSettings))] {
+                                  ("All Apps", "3", #selector(goApps)), ("Quick Settings", "4", #selector(goQuickSettings)),
+                                  ("Notifications", "5", #selector(goNotifications))] {
             phoneMenu.addItem(withTitle: title, action: sel, keyEquivalent: key).target = self
         }
         phoneItem.submenu = phoneMenu; menu.addItem(phoneItem)
@@ -1347,6 +1457,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(withTitle: "Actual Size", action: #selector(sizeActual), keyEquivalent: "0").target = self
         viewMenu.addItem(withTitle: "Phone Size", action: #selector(sizePhone), keyEquivalent: "9").target = self
         viewItem.submenu = viewMenu; menu.addItem(viewItem)
+        // Edit: so ⌘C, ⌘V and ⌘A work in text fields (the pairing code, an address, the PIN).
+        let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        menu.insertItem(editItem, at: 1)
+        // Window and Help, like every Mac app.
+        let windowItem = NSMenuItem(), windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(closeWindowAction), keyEquivalent: "w").target = self
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowItem.submenu = windowMenu; menu.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
+        let helpItem = NSMenuItem(), helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(withTitle: "Paired Help", action: #selector(openHelp), keyEquivalent: "?").target = self
+        helpMenu.addItem(withTitle: "Report an Issue…", action: #selector(openIssues), keyEquivalent: "").target = self
+        helpItem.submenu = helpMenu; menu.addItem(helpItem)
+        NSApp.helpMenu = helpMenu
         NSApp.mainMenu = menu
 
         splash = MirrorWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 650), styleMask: .borderless, backing: .buffered, defer: false)
@@ -1355,6 +1490,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         splash.hasShadow = true
         splash.isMovableByWindowBackground = true
         splash.contentView = NSHostingView(rootView: Splash(model: model, bar: barHeight))
+        Bonjour.shared.start()
+        model.openSetup = { [weak self] in self?.showConnectSetup() }
         placeSplash()
         splash.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -1393,10 +1530,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     let onboarding = OnboardingWindow()
+    @objc func showAbout() {
+        let credits = NSMutableAttributedString(string: "Use your Android phone from your Mac.\n\nIncludes work by Dinesh Yerra (@dinokage).")
+        let style = NSMutableParagraphStyle(); style.alignment = .center
+        credits.addAttributes([.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style],
+                              range: NSRange(location: 0, length: credits.length))
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+    @objc func openHelp() { NSWorkspace.shared.open(URL(string: "https://github.com/mr-robot6967/paired#readme")!) }
+    @objc func openIssues() { NSWorkspace.shared.open(URL(string: "https://github.com/mr-robot6967/paired/issues")!) }
+
+    let settingsWindow = SettingsWindow()
+    @objc func showSettings() { settingsWindow.show(app: self, companion: companion) }
+    let setupWindow = SetupWindow()
+    func showConnectSetup() { setupWindow.show(app: self) }
+
     func showOnboarding() {
         onboarding.onFinish = { [weak self] in self?.openMirror() }
         onboarding.show(app: self, companion: companion)
     }
+
+    // Right-clicking Paired in the Dock: the main actions, like a first-party app.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let m = NSMenu()
+        let locked = session?.phoneLocked ?? companion.phoneLocked
+        m.addItem(withTitle: "Open Phone", action: #selector(openPhoneFromDock), keyEquivalent: "").target = self
+        if companion.serial != nil {
+            m.addItem(withTitle: locked == false ? "Lock Phone" : "Unlock Phone",
+                      action: locked == false ? #selector(goLock) : #selector(goUnlock), keyEquivalent: "").target = self
+            m.addItem(withTitle: "Recent Photos & Files…", action: #selector(showRecents), keyEquivalent: "").target = self
+        } else {
+            m.addItem(withTitle: "Connect Your Phone…", action: #selector(connectFromDock), keyEquivalent: "").target = self
+        }
+        return m
+    }
+    @objc func openPhoneFromDock() { openMirror() }
+    @objc func connectFromDock() { showConnectSetup() }
 
     // Opening the app (Dock, Spotlight, `phone`) while it runs in the menu bar.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -1432,6 +1602,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func closeMirror() {
         wantMirror = false
+        model.inUse = false
         pictureRetries = 0
         inUseWait = false
         stopUseWatcher()
@@ -1489,7 +1660,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     _ = Session.adb(["-s", s, "tcpip", "5555"])
                     sleep(3)
                 }
-            } else if let tcp = all.first(where: { !$0.contains("usb:") && ready($0) }) {
+            } else if let tcp = all.first(where: { !$0.contains("usb:") && !$0.contains("._adb-tls-") && ready($0) }) {
                 serial = tcp.split(separator: " ").first.map(String.init); wireless = true
             } else {
                 // Saved addresses first, then your own Tailscale phones (its Tailscale address can change).
@@ -1503,12 +1674,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         break
                     }
                 }
+                // Not at a saved address: the phone's own Wireless debugging announces itself on this Wi-Fi.
+                if serial == nil {
+                    for ep in Session.wirelessPhones() {
+                        let parts = ep.split(separator: ":")
+                        if let ip = parts.first.map(String.init), let port = parts.last.flatMap({ Int($0) }),
+                           let s = Session.connectVerified(ip, port: port, known: known) { serial = s; wireless = true; break }
+                    }
+                }
             }
             // Remember this phone's hardware serial, so a new address is only trusted if it's the same phone.
             if let s = serial, !s.contains(":") {   // plugged in: the one place we trust without checking
-                let id = Session.adb(["-s", s, "shell", "getprop", "ro.serialno"])
-                if !id.isEmpty { UserDefaults.standard.set(id, forKey: "phoneSerial") }
-                Session.establishToken(s)
+                Session.rememberPhone(s)
             }
             let unauthorized = all.contains { $0.contains("unauthorized") }
             let name = serial.map { Session.adb(["-s", $0, "shell", "settings", "get", "global", "device_name"]) } ?? ""
@@ -1520,8 +1697,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 guard let serial else {
-                    self.model.status = unauthorized ? "Tap Allow on your phone"
-                        : "Can't reach your phone.\nPut it on the same Wi-Fi as this Mac, or plug it in."
+                    self.model.needsSetup = true
+                    self.model.status = unauthorized ? "Tap Allow on your phone to let this Mac connect."
+                        : "Make sure it's unlocked and on the same Wi-Fi network as this Mac."
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.poll() }
                     return
                 }
@@ -1529,6 +1707,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.model.name = name
                     UserDefaults.standard.set(name, forKey: "name")
                 }
+                self.model.needsSetup = false
                 self.model.status = wireless ? "Connecting wirelessly…" : "Connecting…"
                 self.connect(serial, wireless: wireless)
             }
@@ -1907,7 +2086,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         endInUseNotice(s.serial)
         session = nil
         mirror?.orderOut(nil)
-        model.status = "\(model.name) is in use.\nLock your phone to continue here."
+        model.inUse = true
+        model.status = "Lock it to continue here."
         splash.alphaValue = 1
         splash.makeKeyAndOrderFront(nil)
         waitForLock(s.serial)
@@ -1923,6 +2103,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if w.contains("Asleep") || w.contains("Dozing") {
                         self.inUseWait = false
                         clog("phone locked: resuming mirroring")
+                        self.model.inUse = false
                         self.model.status = "Connecting…"
                         self.poll()
                     } else {

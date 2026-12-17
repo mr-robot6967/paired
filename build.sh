@@ -2,13 +2,13 @@
 # Builds Paired.app into ./build. Usage: ./build.sh [--install]
 set -e
 cd "${0:h}"
-VERSION="1.3.0"
+VERSION="1.4.0"
 APP="build/Paired.app"
 rm -rf "$APP"
 mkdir -p build/icon.iconset "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Apple silicon, runs on macOS 12 Monterey and later. (Without an explicit target the compiler would mark
 # the app for this Mac's own macOS version, and it wouldn't open on anything older.)
-swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift appicons.swift hotkeys.swift liveactivities.swift recents.swift \
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 main.swift companion.swift callui.swift dialer.swift onboarding.swift updater.swift phone.swift unlock.swift appicons.swift hotkeys.swift liveactivities.swift recents.swift setup.swift bonjour.swift settings.swift \
   -o "$APP/Contents/MacOS/Paired"
 swift icon.swift
 for s in 16 32 128 256 512; do
@@ -39,6 +39,8 @@ cat > "$APP/Contents/Info.plist" <<P
 </dict></array>
 <key>NSBluetoothAlwaysUsageDescription</key><string>To check your phone is nearby before connecting to it.</string>
 <key>NSAppleEventsUsageDescription</key><string>To open the page you're viewing on your phone.</string>
+<key>NSLocalNetworkUsageDescription</key><string>To find your phone on this Wi-Fi network.</string>
+<key>NSBonjourServices</key><array><string>_adb-tls-connect._tcp</string><string>_adb-tls-pairing._tcp</string></array>
 </dict></plist>
 P
 # Sign with the stable "Paired Code Signing" identity when this Mac has it, so macOS keeps recognising Paired

@@ -281,3 +281,104 @@ extension PhoneOutput {
         return out.sorted { $0.seconds < $1.seconds }
     }
 }
+
+// MARK: - Connecting without a cable (Android's Wireless debugging) and spotting a phone on USB
+
+struct MDNSService: Equatable {
+    enum Kind { case connect, pairing }
+    var name: String          // "adb-<hardware serial>-<random suffix>"
+    var kind: Kind
+    var endpoint: String      // "192.168.7.21:39421"
+}
+
+extension String {
+    // adb lists a phone it found by itself over Wi-Fi under its service name, not an address
+    // ("adb-<serial>-<suffix>._adb-tls-connect._tcp"): not a USB serial, and not an "ip:port" either.
+    var isDiscoveredName: Bool { contains("._adb-tls-") }
+    var isUSBSerial: Bool { !contains(":") && !isDiscoveredName }
+}
+
+extension PhoneOutput {
+    // `adb mdns services`:
+    //   List of discovered mdns services
+    //   adb-ABCD1234EFGH5678-AbCdEf <tab> _adb-tls-connect._tcp. <tab> 192.168.7.21:39421
+    //   adb-ABCD1234EFGH5678-AbCdEf <tab> _adb-tls-pairing._tcp. <tab> 192.168.7.21:41234
+    static func mdnsServices(_ output: String) -> [MDNSService] {
+        output.split(separator: "\n").compactMap { line in
+            let f = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
+            guard f.count >= 3, let endpoint = f.last, isEndpoint(endpoint) else { return nil }
+            let kind: MDNSService.Kind
+            if f.contains(where: { $0.hasPrefix("_adb-tls-connect") }) { kind = .connect }
+            else if f.contains(where: { $0.hasPrefix("_adb-tls-pairing") }) { kind = .pairing }
+            else { return nil }
+            return MDNSService(name: f[0], kind: kind, endpoint: endpoint)
+        }
+    }
+
+    // "a.b.c.d:port", exactly.
+    static func isEndpoint(_ s: String) -> Bool {
+        let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let port = Int(parts[1]), (1 ... 65535).contains(port) else { return false }
+        let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
+        return octets.count == 4 && octets.allSatisfy { (0 ... 255).contains($0) } && parts[0].split(separator: ".").count == 4
+    }
+
+    // Only addresses on this Mac's own side of a router (home/office networks, Tailscale, link-local): a typo or a
+    // hostile advertisement can't point Paired at a stranger's machine on the internet.
+    static func isPrivateEndpoint(_ s: String) -> Bool {
+        guard isEndpoint(s) else { return false }
+        let o = s.split(separator: ":")[0].split(separator: ".").compactMap { Int($0) }
+        return o[0] == 10 || (o[0] == 172 && (16 ... 31).contains(o[1])) || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 100 && (64 ... 127).contains(o[1])) || (o[0] == 169 && o[1] == 254)
+    }
+
+    // An advertisement from this Mac itself (a test, or another tool on it) is never the phone.
+    static func isOwnEndpoint(_ endpoint: String, ownAddresses: Set<String>) -> Bool {
+        guard let ip = endpoint.split(separator: ":").first else { return false }
+        return ownAddresses.contains(String(ip)) || ip.hasPrefix("127.")
+    }
+
+    static func isPairingCode(_ s: String) -> Bool { s.count == 6 && s.allSatisfy { $0.isASCII && $0.isNumber } }
+
+    // `adb pair`: "Successfully paired to 192.168.7.21:41234 [guid=adb-ABCD1234EFGH5678-AbCdEf]" or
+    // "Failed: Wrong password or connection was dropped." / "error: ...".
+    static func pairOutcome(_ output: String) -> (ok: Bool, serial: String?, message: String) {
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("Successfully paired") {
+            var serial: String?
+            if let r = text.range(of: "guid="), let end = text[r.upperBound...].firstIndex(of: "]") {
+                serial = serialFromServiceName(String(text[r.upperBound ..< end]))
+            }
+            return (true, serial, "Paired")
+        }
+        let lower = text.lowercased()
+        if lower.contains("wrong password") { return (false, nil, "That code didn't work. Check the 6 digits on your phone; the code changes each time the pairing screen opens.") }
+        if lower.contains("timed out") || lower.contains("connection refused") || lower.contains("unable to connect") || lower.contains("cannot connect") {
+            return (false, nil, "Couldn't reach the phone. Keep the \"Pair device with pairing code\" screen open on it, on the same Wi-Fi as this Mac.")
+        }
+        return (false, nil, "Pairing didn't work. Open the \"Pair device with pairing code\" screen on your phone and try again.")
+    }
+
+    // "adb-ABCD1234EFGH5678-AbCdEf" -> "ABCD1234EFGH5678" (the phone's hardware serial, then a random suffix).
+    static func serialFromServiceName(_ name: String) -> String? {
+        guard name.hasPrefix("adb-"), let last = name.lastIndex(of: "-"), last > name.index(name.startIndex, offsetBy: 4) else { return nil }
+        let serial = String(name[name.index(name.startIndex, offsetBy: 4) ..< last])
+        return serial.isEmpty ? nil : serial
+    }
+
+    // A phone plugged in by USB, from `ioreg -p IOUSB -l -w0`: its name if it's from a known Android maker.
+    // Used to tell "no cable" from "cable in, but USB debugging is off".
+    static func androidUSBPhone(_ ioreg: String) -> String? {
+        let vendors: Set<Int> = [0x22d9, 0x2a70, 0x18d1, 0x04e8, 0x2717, 0x12d1, 0x2d95, 0x0e8d, 0x1004, 0x22b8, 0x0fce, 0x0b05,
+                                 0x1782, 0x1bbb, 0x2ae5, 0x19d2, 0x0bb4, 0x05c6, 0x2916, 0x1949, 0x0489, 0x1ebf, 0x2e17]
+        for block in ioreg.components(separatedBy: "+-o ").dropFirst() {
+            guard let v = block.range(of: "\"idVendor\" = "),
+                  let id = Int(block[v.upperBound...].prefix { $0.isNumber }), vendors.contains(id) else { continue }
+            if let n = block.range(of: "\"USB Product Name\" = \""), let end = block[n.upperBound...].firstIndex(of: "\"") {
+                return String(block[n.upperBound ..< end])
+            }
+            return "Phone"
+        }
+        return nil
+    }
+}

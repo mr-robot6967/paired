@@ -201,7 +201,7 @@ struct OnboardingView: View {
     }
 }
 
-private struct GlassButton: ViewModifier {
+struct GlassButton: ViewModifier {
     var prominent: Bool
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
@@ -213,7 +213,7 @@ private struct GlassButton: ViewModifier {
 }
 
 // System Settings look: grouped, inset rounded section (falls back to a plain rounded box before macOS 13).
-private struct Grouped<Content: View>: View {
+struct Grouped<Content: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View {
         if #available(macOS 13.0, *) {
@@ -231,7 +231,7 @@ private struct Grouped<Content: View>: View {
 }
 
 // Coloured rounded-square symbol, as in System Settings.
-private struct SettingsIcon: View {
+struct SettingsIcon: View {
     var symbol: String, color: Color
     var body: some View {
         Image(systemName: symbol)
@@ -242,7 +242,7 @@ private struct SettingsIcon: View {
     }
 }
 
-private struct PageHeader: View {
+struct PageHeader: View {
     var symbol: String, color: Color, title: String, subtitle: String
     var compact = false
     var body: some View {
@@ -308,7 +308,7 @@ private struct Feature: View {
 }
 
 // One row of a checklist: icon, title and detail, then a status or action.
-private struct CheckRow<Trailing: View>: View {
+struct CheckRow<Trailing: View>: View {
     var symbol: String, color: Color
     var title: String, detail: String
     @ViewBuilder var trailing: () -> Trailing
@@ -326,7 +326,7 @@ private struct CheckRow<Trailing: View>: View {
     }
 }
 
-private struct StatusMark: View {
+struct StatusMark: View {
     var done: Bool?
     var body: some View {
         if done == true {
