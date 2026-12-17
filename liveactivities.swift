@@ -46,6 +46,7 @@ final class LiveActivities {
         }
         b.title = " " + a.status()
         b.toolTip = [a.title, a.text].filter { !$0.isEmpty }.joined(separator: "\n")
+        b.setAccessibilityLabel("\(Companion.appName(a.pkg)), \(a.status())")
         let menu = NSMenu()
         let head = NSMenuItem(title: Companion.appName(a.pkg), action: nil, keyEquivalent: "")
         head.isEnabled = false

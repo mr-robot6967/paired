@@ -145,6 +145,9 @@ final class RecentTile: NSView, NSDraggingSource, NSFilePromiseProviderDelegate 
         image.image = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
         image.imageScaling = .scaleProportionallyDown
         addSubview(image)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(file.name)
+        setAccessibilityHelp("Drag to your Mac, or double-click to save to Downloads")
         toolTip = "\(file.name)\n\(ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)) · drag to your Mac, or double-click to save to Downloads"
         if PhoneRecents.isVideo(file.name) {
             let play = NSImageView(image: NSImage(systemSymbolName: "play.circle.fill", accessibilityDescription: "Video") ?? NSImage())

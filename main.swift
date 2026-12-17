@@ -954,10 +954,12 @@ final class Session {
                     self?.startSoundWhenUnlocked()
                     return
                 }
-                // Create the player on the main thread, and only if the session hasn't been stopped meanwhile.
+                // Build the player here, off the main thread: when the system's audio service is slow this can take
+                // a long time, and the whole app froze while it did. Only hand it over on the main thread.
+                let au = Audio()
                 let player: Audio? = DispatchQueue.main.sync {
                     guard let self, !self.stopped else { return nil }
-                    let au = Audio(); self.audio = au; return au
+                    self.audio = au; return au
                 }
                 guard let player else { return }
                 self?.audioLoop(a, aac: ac == 0x0061_6163, into: player)
@@ -1410,6 +1412,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastPhoneClip = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // One Paired at a time. The login item, the Dock and `open` can all start another copy; a second copy would add a
+        // second menu bar icon and fight the first over the phone. Wait a moment first: during an update the old copy
+        // is just on its way out.
+        let me = NSRunningApplication.current
+        func others() -> [NSRunningApplication] {
+            NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != me && !$0.isTerminated }
+        }
+        for _ in 0 ..< 15 where !others().isEmpty { usleep(200_000) }
+        if let other = others().first {
+            clog("Paired is already running: this copy quits")
+            other.activate(options: [])
+            exit(0)
+        }
         // Like iPhone Mirroring: locking the Mac (or its screen sleeping) ends mirroring, so the phone is free to
         // time out and lock itself instead of being kept awake for an empty desk.
         let stopForLock: (Notification) -> Void = { [weak self] _ in
@@ -1515,6 +1530,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotKeys.start()
         hangWatch.start()
         startClipboardSync()
+        companion.migrateLoginItem()
         if OnboardingWindow.needed && !CommandLine.arguments.contains("--test-call") {
             // First run: welcome and setup first, then the phone.
             wantMirror = false
@@ -1834,7 +1850,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let known = size.width > 1 && size.height > 1
         let visible = mirror?.isVisible == true
         let f = phoneFrame(known ? size : CGSize(width: 1080, height: 2400), screen: mirror?.screen,
-                           center: visible ? mirror.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) } : nil)
+                           center: visible ? mirror.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) } : savedMirrorCenter())
         splash.setFrame(f, display: true)
     }
 
@@ -1861,6 +1877,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func sizePhone() { if let s = session { fit(s.size) } }
 
+    // Where the phone window was last, if that's still on a screen.
+    func savedMirrorCenter() -> NSPoint? {
+        guard let a = UserDefaults.standard.array(forKey: "mirrorCenter") as? [Double], a.count == 2 else { return nil }
+        let p = NSPoint(x: a[0], y: a[1])
+        return NSScreen.screens.contains { $0.visibleFrame.contains(p) } ? p : nil
+    }
+    func windowDidMove(_ n: Notification) {
+        guard let w = n.object as? NSWindow, w === mirror, w.isVisible else { return }
+        UserDefaults.standard.set([Double(w.frame.midX), Double(w.frame.midY)], forKey: "mirrorCenter")
+    }
+
     func fit(_ size: CGSize) {
         guard let w = mirror, size.width > 0, size.height > 0 else { return }
         UserDefaults.standard.set(Double(size.width), forKey: "phoneW")
@@ -1870,7 +1897,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var wd = h * size.width / size.height
         if wd > vf.width * 0.8 { wd = vf.width * 0.8; h = wd * size.height / size.width }
         let frame = w.frame
-        let center = w.isVisible ? NSPoint(x: frame.midX, y: frame.midY) : NSPoint(x: vf.midX, y: vf.midY)
+        let center = w.isVisible ? NSPoint(x: frame.midX, y: frame.midY) : (savedMirrorCenter() ?? NSPoint(x: vf.midX, y: vf.midY))
         let total = NSSize(width: wd, height: h + barHeight)
         w.contentAspectRatio = total
         w.setFrame(NSRect(x: center.x - total.width / 2, y: center.y - total.height / 2, width: total.width, height: total.height), display: true)
@@ -2145,6 +2172,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch u.scheme?.lowercased() {
             case "tel", "telprompt": companion.call(target)
             case "sms", "imessage": companion.text(target)
+            case "paired":
+                // Link actions (Shortcuts → Open URL, a launcher, a script). A web page can open links too, so an unlock
+                // from a link always asks for Touch ID, even with "Unlock without asking for Touch ID" on.
+                switch PhoneOutput.pairedAction(u) {
+                case "open": openMirror()
+                case "unlock": companion.startUnlock(requireTouchID: true)
+                case "lock": companion.lockPhone()
+                case "connect": showConnectSetup()
+                case "settings": showSettings()
+                case "recents": showRecents()
+                default: break
+                }
             default: break
             }
         }

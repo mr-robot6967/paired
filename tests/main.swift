@@ -224,5 +224,9 @@ check(PhoneOutput.isOwnEndpoint("192.168.7.10:41234", ownAddresses: ["192.168.7.
 check(PhoneOutput.isOwnEndpoint("127.0.0.1:41234", ownAddresses: []), "loopback is ignored")
 check(!PhoneOutput.isOwnEndpoint("192.168.7.22:41234", ownAddresses: ["192.168.7.10"]), "the phone is not ignored")
 
+check(PhoneOutput.pairedAction(URL(string: "paired://unlock")!) == "unlock" && PhoneOutput.pairedAction(URL(string: "paired://open")!) == "open", "paired:// links: open and unlock")
+check(PhoneOutput.pairedAction(URL(string: "PAIRED://Lock")!) == "lock", "paired:// is not case sensitive")
+check(PhoneOutput.pairedAction(URL(string: "paired://format-disk")!) == nil && PhoneOutput.pairedAction(URL(string: "https://example.com")!) == nil, "other links are ignored")
+
 print("\(total - failed)/\(total) checks passed")
 exit(failed == 0 ? 0 : 1)

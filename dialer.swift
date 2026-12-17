@@ -50,7 +50,7 @@ struct DialerView: View {
                     .font(.system(size: 15))
                     .onSubmit { if isNumber { call(model.query) } else if let c = model.matches.first { call(c.number) } }
                 if !model.query.isEmpty {
-                    Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill").accessibilityLabel("Clear search").foregroundStyle(.secondary) }
                         .buttonStyle(.plain)
                 }
             }
@@ -117,13 +117,13 @@ struct DialerView: View {
             HStack(spacing: 18) {
                 Color.clear.frame(width: 64, height: 64)
                 Button { call(model.query) } label: {
-                    Image(systemName: "phone.fill").font(.system(size: 24)).foregroundStyle(.white)
+                    Image(systemName: "phone.fill").accessibilityLabel("Call").font(.system(size: 24)).foregroundStyle(.white)
                         .frame(width: 64, height: 64).background(Color.green, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!isNumber)
                 Button { if !model.query.isEmpty { model.query.removeLast() } } label: {
-                    Image(systemName: "delete.left").font(.system(size: 20)).foregroundStyle(.secondary).frame(width: 64, height: 64)
+                    Image(systemName: "delete.left").accessibilityLabel("Delete").font(.system(size: 20)).foregroundStyle(.secondary).frame(width: 64, height: 64)
                 }
                 .buttonStyle(.plain)
                 .opacity(model.query.isEmpty ? 0 : 1)

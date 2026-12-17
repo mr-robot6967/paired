@@ -345,7 +345,7 @@ private struct ConnectPage: View {
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(symbol: "cable.connector", color: .blue, title: "Connect Your Phone",
-                       subtitle: "Plug it in once with a USB cable. After that it works wirelessly.")
+                       subtitle: "Connect it over Wi-Fi or with a USB cable, once. After that it works wirelessly.")
             Grouped {
                 CheckRow(symbol: "wrench.and.screwdriver.fill", color: .gray, title: "Phone tools",
                          detail: model.toolsOK ? "Installed" : "Install them with Homebrew, then come back.") {
@@ -371,6 +371,8 @@ private struct ConnectPage: View {
                         step(2, "Tap Build number 7 times to turn on Developer options.")
                         step(3, "In Developer options, turn on USB debugging.")
                         step(4, "Plug the phone into this Mac and tap Allow.")
+                        Button("Connect Without a Cable…") { model.app?.showConnectSetup() }
+                            .buttonStyle(.link).font(.system(size: 12)).padding(.top, 4).padding(.leading, 28)
                     }
                     .padding(.vertical, 4)
                 }

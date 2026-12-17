@@ -57,6 +57,12 @@ final class HangWatch {
                         if stuck > 1.5 { clog(String(format: "hang: the app didn't respond for %.1f s%@", stuck, wasSampled ? " (sample saved)" : "")) }
                     }
                 } else if Date().timeIntervalSince(started) > 1.5 {
+                    // Not a freeze: a menu is open or a dialog is up (the app is waiting for you, in its own nested loop).
+                    let mode = CFRunLoopCopyCurrentMode(CFRunLoopGetMain()).map { $0.rawValue as String }
+                    if mode == "NSEventTrackingRunLoopMode" || mode == "NSModalPanelRunLoopMode" {
+                        self.lock.lock(); self.since = Date(); self.lock.unlock()
+                        continue
+                    }
                     self.lock.lock(); let already = self.sampled; self.sampled = true; self.lock.unlock()
                     if !already { HangWatch.sample() }
                 }

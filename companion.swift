@@ -7,6 +7,7 @@ import SwiftUI
 import UserNotifications
 import IOBluetooth
 import IOKit.ps
+import ServiceManagement
 
 func clog(_ m: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Paired-app.log")
@@ -50,6 +51,7 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
     private(set) var serial: String?
     var unlocking = false
     var unlockCancelled = false
+    var forceTouchID = false   // an unlock started from a link: always ask, whatever "Unlock without asking" says
     var unlockPrompt: LAContext?   // the Touch ID prompt of the unlock in progress, so locking can close it
     var link: Session?                 // background control link: clipboard + opening apps, no video
     private var linkStarting = false
@@ -1348,11 +1350,35 @@ final class Companion: NSObject, UNUserNotificationCenterDelegate, NSMenuDelegat
         if loginEnabled {
             try? FileManager.default.removeItem(at: agentURL)
         } else {
-            let exe = Bundle.main.executablePath ?? ""
-            let plist: [String: Any] = ["Label": Bundle.main.bundleIdentifier ?? "paired", "ProgramArguments": [exe, "--background"], "RunAtLoad": true]
-            try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            (plist as NSDictionary).write(to: agentURL, atomically: true)
+            writeLoginAgent()
         }
+    }
+    private func writeLoginAgent() {
+        let exe = Bundle.main.executablePath ?? ""
+        let plist: [String: Any] = ["Label": Bundle.main.bundleIdentifier ?? "paired", "ProgramArguments": [exe, "--background"], "RunAtLoad": true]
+        try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        (plist as NSDictionary).write(to: agentURL, atomically: true)
+    }
+
+    // macOS only starts login items registered through the system (System Settings → Login Items) when the app is signed
+    // with a paid Developer ID; Paired's own certificate is refused ("unknown certificate chain"). A development build
+    // registered one by mistake: remove it, and keep "Open at Login" working the file way.
+    func migrateLoginItem() {
+        let stale = "io.github.mr-robot6967.paired.login"
+        func launchctl(_ args: [String]) -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = args
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return -1 }
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        guard launchctl(["print", "gui/\(getuid())/\(stale)"]) == 0 else { return }   // nothing left over
+        if #available(macOS 13.0, *) { try? SMAppService.agent(plistName: stale + ".plist").unregister() }
+        _ = launchctl(["bootout", "gui/\(getuid())/\(stale)"])
+        if !FileManager.default.fileExists(atPath: agentURL.path) { writeLoginAgent() }
+        clog("login item: removed a leftover system registration and kept Open at Login working (the system's login item needs a Developer ID)")
     }
 
     // MARK: menu bar

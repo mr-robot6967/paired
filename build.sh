@@ -36,6 +36,9 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleURLTypes</key><array><dict>
   <key>CFBundleURLName</key><string>Phone calls and texts</string>
   <key>CFBundleURLSchemes</key><array><string>tel</string><string>telprompt</string><string>sms</string></array>
+</dict><dict>
+  <key>CFBundleURLName</key><string>Paired</string>
+  <key>CFBundleURLSchemes</key><array><string>paired</string></array>
 </dict></array>
 <key>NSBluetoothAlwaysUsageDescription</key><string>To check your phone is nearby before connecting to it.</string>
 <key>NSAppleEventsUsageDescription</key><string>To open the page you're viewing on your phone.</string>

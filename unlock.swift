@@ -95,7 +95,9 @@ extension Companion {
         if let phone = unlockID { UnlockStore.delete(phone) }
     }
 
-    @objc func unlockPhone() {
+    @objc func unlockPhone() { startUnlock(requireTouchID: false) }
+    func startUnlock(requireTouchID: Bool) {
+        forceTouchID = requireTouchID
         guard !unlocking, let serial = app?.session?.serial ?? serial else { return }
         guard callState == 0 else { clog("unlock: not during a call"); return }   // a swipe on the call screen answers it
         unlocking = true
@@ -137,7 +139,7 @@ extension Companion {
 
         // Ask for Touch ID, and meanwhile bring up the keypad (that reveals nothing). With "Authenticate
         // Automatically" (iPhone Mirroring's option), an unlocked Mac is proof enough: no prompt.
-        let automatic = UnlockStore.authenticateAutomatically && !Companion.macLocked()
+        let automatic = UnlockStore.authenticateAutomatically && !Companion.macLocked() && !DispatchQueue.main.sync(execute: { forceTouchID })
         clog(automatic ? "unlock: authenticating automatically (Mac is unlocked)" : "unlock: asking for Touch ID")
         let done = DispatchSemaphore(value: 0)
         var allowed = false

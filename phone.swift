@@ -332,6 +332,13 @@ extension PhoneOutput {
             || (o[0] == 100 && (64 ... 127).contains(o[1])) || (o[0] == 169 && o[1] == 254)
     }
 
+    // paired://open, unlock, lock, connect, settings, recents. Anything else is ignored.
+    static func pairedAction(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "paired" else { return nil }
+        let name = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+        return ["open", "unlock", "lock", "connect", "settings", "recents"].contains(name) ? name : nil
+    }
+
     // An advertisement from this Mac itself (a test, or another tool on it) is never the phone.
     static func isOwnEndpoint(_ endpoint: String, ownAddresses: Set<String>) -> Bool {
         guard let ip = endpoint.split(separator: ":").first else { return false }
