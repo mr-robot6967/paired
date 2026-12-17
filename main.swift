@@ -160,8 +160,8 @@ struct TitleBar: View {
     var notifications: () -> Void
     var recentFiles: () -> Void
     var body: some View {
-        HStack(spacing: 14) {
-            Button(action: close) { Image(systemName: "xmark").accessibilityLabel("Close") }.help("Close")
+        HStack(spacing: 12) {
+            Color.clear.frame(width: 50, height: 1)   // the window's own red, yellow and green buttons sit here
             Spacer(minLength: 0)
             Text(model.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 0)
@@ -1848,11 +1848,34 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sv.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             bar.topAnchor.constraint(equalTo: root.topAnchor, constant: 4),
-            bar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.86),
+            bar.widthAnchor.constraint(equalTo: root.widthAnchor, multiplier: 0.95),
             banner.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             banner.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -28),
         ])
-        root.onHover = { [weak self] on in self?.model.toolbar = on }
+        // The system's own window buttons (not drawn copies): close, minimise, and zoom (off: the shape is the phone's).
+        let close = NSWindow.standardWindowButton(.closeButton, for: .titled)!
+        close.target = self; close.action = #selector(closeWindowAction)
+        let mini = NSWindow.standardWindowButton(.miniaturizeButton, for: .titled)!
+        mini.target = w; mini.action = #selector(NSWindow.miniaturize(_:))
+        let zoom = NSWindow.standardWindowButton(.zoomButton, for: .titled)!
+        zoom.isEnabled = false
+        let lights = [close, mini, zoom]
+        for (i, b) in lights.enumerated() {
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.alphaValue = 0
+            root.addSubview(b)
+            NSLayoutConstraint.activate([
+                b.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 14 + CGFloat(i) * 20),
+                b.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            ])
+        }
+        root.onHover = { [weak self] on in
+            self?.model.toolbar = on
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+                for b in lights { b.animator().alphaValue = on ? 1 : 0 }
+            }
+        }
         sv.onDrop = { [weak self] urls in self?.companion.send(urls) }
         sv.onSwipeUpWhileLocked = { [weak self] in self?.companion.unlockPhone() }
         w.contentView = root
