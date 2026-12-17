@@ -117,6 +117,8 @@ private struct CallsPane: View {
         if let c = model.companion {
             GroupedForm {
                 Section {
+                    Switch(title: "Play phone sound on this Mac", detail: "Music, videos and games from the phone play through this Mac. Applies the next time the phone's window opens.",
+                           get: { Audio.soundOn }, change: { Audio.soundOn.toggle() }, model: model)
                     Switch(title: "Play call audio on this Mac", detail: "You hear the caller on the Mac, and the phone stays quiet.",
                            get: { c.callAudioOn }, change: { c.toggleCallAudio() }, model: model)
                     Switch(title: "Silence the phone when this Mac rings", detail: "The phone doesn't ring or vibrate while the Mac does.",
@@ -186,7 +188,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             }
             pane("General", "gearshape", 390, GeneralPane(model: model))
             pane("Notifications", "bell.badge", 520, NotificationsPane(model: model))
-            pane("Calls & Sound", "phone.and.waveform", 300, CallsPane(model: model))
+            pane("Calls & Sound", "phone.and.waveform", 360, CallsPane(model: model))
             pane("Unlock", "touchid", 330, UnlockPane(model: model))
             let saved = UserDefaults.standard.integer(forKey: "settingsPane")
             tabs.selectedTabViewItemIndex = (0 ..< 4).contains(saved) ? saved : 0

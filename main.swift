@@ -330,6 +330,14 @@ final class Audio {
         set { UserDefaults.standard.set(newValue, forKey: "soundBoost") }
     }
     func setBoost(_ on: Bool) { boostEnabled = on }
+    // Phone sound on the Mac at all (Settings → Calls & Sound). Off: the phone's sound isn't requested or played.
+    static var soundOn: Bool {
+        get { UserDefaults.standard.object(forKey: "phoneSound") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "phoneSound") }
+    }
+    private var stopped = false
+    private var observer: NSObjectProtocol?
+    private static let queue = DispatchQueue(label: "audio-engine", qos: .userInitiated)
 
     init() {
         engine.attach(player)
@@ -340,8 +348,19 @@ final class Audio {
         engine.attach(limiter)
         engine.connect(player, to: limiter, format: format)
         engine.connect(limiter, to: engine.mainMixerNode, format: format)
-        try? engine.start()
+        let started = Date()
+        do { try engine.start() } catch { clog("audio: the engine didn't start (\(error.localizedDescription))") }
         player.play()
+        let took = Date().timeIntervalSince(started)
+        if took > 2 { clog(String(format: "audio: the Mac's audio service took %.1f s to start the engine", took)) }
+        // The Mac's sound output changed (AirPods in or out, a display's speakers): the engine stops itself, so start it again.
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            Audio.queue.asyncAfter(deadline: .now() + 0.4) {
+                guard let self, !self.stopped, !self.engine.isRunning else { return }
+                do { try self.engine.start(); self.player.play(); clog("audio: restarted after the sound output changed") }
+                catch { clog("audio: couldn't restart after the sound output changed (\(error.localizedDescription))") }
+            }
+        }
     }
 
     // AAC: the config packet carries the AudioSpecificConfig.
@@ -415,7 +434,13 @@ final class Audio {
         }
         schedule(buf)
     }
-    func stop() { player.stop(); engine.stop() }
+    // Off the calling thread: stopping talks to the audio service, and that can be slow.
+    func stop() {
+        stopped = true
+        if let o = observer { NotificationCenter.default.removeObserver(o); observer = nil }
+        let player = self.player, engine = self.engine
+        Audio.queue.async { player.stop(); engine.stop() }
+    }
 }
 
 // MARK: - Phone session (server + sockets + control)
@@ -954,6 +979,8 @@ final class Session {
                     self?.startSoundWhenUnlocked()
                     return
                 }
+                // Phone sound switched off: read and drop it, so the phone isn't left waiting.
+                guard Audio.soundOn else { self?.audioLoop(a, aac: ac == 0x0061_6163, into: nil); return }
                 // Build the player here, off the main thread: when the system's audio service is slow this can take
                 // a long time, and the whole app froze while it did. Only hand it over on the main thread.
                 let au = Audio()
@@ -970,6 +997,7 @@ final class Session {
     // Android 11 only lets sound be captured while the phone is unlocked, and mirroring often starts on the lock
     // screen. Wait for the unlock, then start sound on its own.
     private func startSoundWhenUnlocked() {
+        guard Audio.soundOn else { return }
         guard Session.adb(["-s", serial, "shell", "getprop", "ro.build.version.sdk"]) == "30" else {
             clog("phone sound not available (needs Android 11 or later)"); return
         }
